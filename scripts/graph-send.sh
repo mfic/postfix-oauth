@@ -136,6 +136,12 @@ esac
 
 sizes="message $(wc -c < "$msg") bytes, request $(base64 -w0 < "$msg" | wc -c) bytes"
 case "$status" in
+    # Microsoft's gateway gives up after 30 s while sendMail may still go through
+    # behind it. Seen once: the retry then delivered the message a second time.
+    # Retrying risks a duplicate, bouncing would risk losing the message.
+    504)
+        echo "graph-send: ${log_prefix}HTTP 504 from Graph, deferring - Graph may already have sent it, a retry can deliver it twice ($sizes): $(cat "$response")" >&2
+        exit 75 ;;
     000|429|5*)
         echo "graph-send: ${log_prefix}HTTP $status from Graph, deferring ($sizes): $(cat "$response")" >&2
         exit 75 ;;

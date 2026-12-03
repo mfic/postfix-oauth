@@ -91,6 +91,15 @@ echo 503 > "$TMP/status"
 run_send printers@example.com user@example.org
 check "503 defers (exit 75)" "75" "$(cat "$TMP/exit")"
 
+echo 504 > "$TMP/status"
+run_send printers@example.com user@example.org
+check "504 defers (exit 75)" "75" "$(cat "$TMP/exit")"
+if grep -q 'graph-send: HTTP 504 from Graph, deferring - Graph may already have sent it, a retry can deliver it twice' "$TMP/stderr"; then
+    echo "PASS: 504 warns that the retry can duplicate the message"; pass=$((pass+1))
+else
+    echo "FAIL: 504 warns that the retry can duplicate the message: $(cat "$TMP/stderr")"; fail=$((fail+1))
+fi
+
 echo 429 > "$TMP/status"
 run_send printers@example.com user@example.org
 check "429 throttling defers (exit 75)" "75" "$(cat "$TMP/exit")"

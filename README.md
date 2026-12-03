@@ -473,6 +473,13 @@ Docker only reads that file when it creates the container.
 - Graph errors map to queue behavior: `429`/`5xx` and network failures are
   **deferred and retried**, other `4xx` (e.g. access denied by the scope above)
   **fail the message**. See [Failure notices](#failure-notices).
+- **A `504` can mean the message was sent anyway.** Microsoft's gateway answers
+  `504` after 30 seconds while `sendMail` may still complete behind it. In a live
+  test (December 2026) it did, and the retry delivered the message a second
+  time. The relay still retries, because bouncing could lose a message that was
+  never sent. The log says so: `HTTP 504 from Graph, deferring - Graph may
+  already have sent it, a retry can deliver it twice`. Mail sent through the
+  Exchange connector (step 3c) can't have this problem.
 - Sent mail lands in the sending mailbox's **Sent Items** (Graph default).
 
 ### Large scans
