@@ -36,6 +36,25 @@ read_entries() {
 is_mailbox() { [[ "$1" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]]; }
 looks_like_ip() { [[ "$1" =~ ^[0-9]+(\.[0-9]+){3}(/[0-9]+)?$ || "$1" == *:* ]]; }
 
+# message_size [<value>]: MESSAGE_SIZE_LIMIT as bytes. The value is bytes, or a
+# number with K or M (1024-based); empty means the default, 50M. It must lie
+# between 1M (a bare "30" is a typo for 30M, not 30 bytes) and 150M, Exchange
+# Online's largest message.
+message_size() {
+    local value="${1:-50M}" number bytes
+    [[ "$value" =~ ^([0-9]{1,12})([KkMm]?)$ ]] \
+        || fatal "MESSAGE_SIZE_LIMIT must be bytes, or a number with K or M like 30M, not '$value'."
+    number=$((10#${BASH_REMATCH[1]}))
+    case "${BASH_REMATCH[2]}" in
+        K|k) bytes=$((number * 1024)) ;;
+        M|m) bytes=$((number * 1048576)) ;;
+        *) bytes=$number ;;
+    esac
+    [ "$bytes" -ge 1048576 ] && [ "$bytes" -le 157286400 ] \
+        || fatal "MESSAGE_SIZE_LIMIT '$value' is $bytes bytes, outside 1M to 150M."
+    echo "$bytes"
+}
+
 # cidr_errors <table>: Postfix only warns about a bad cidr line and then ignores
 # it, so this prints those warnings, and succeeds if there are any.
 cidr_errors() { postmap -q 0.0.0.0 "cidr:$1" 2>&1 | grep -E 'warning|fatal'; }
@@ -311,7 +330,7 @@ CONNECTOR_TABLE=/etc/postfix/sender_transport
 CLIENT_FILTERS="" CLIENT_ACCEPTS="" ROUTE_FILTER="" ROUTE_ACCEPT=""
 TRANSPORTS=()
 
-case "${1:?usage: config-tables.sh access|sender-policy <config-dir>, or is-mailbox <value>}" in
+case "${1:?usage: config-tables.sh access|sender-policy <config-dir>, is-mailbox <value> or message-size [<value>]}" in
 
 access)
     load_allowed_senders "${2:?config directory}"
@@ -327,6 +346,10 @@ sender-policy)
 
 is-mailbox)
     is_mailbox "${2-}"
+    ;;
+
+message-size)
+    message_size "${2-}"
     ;;
 
 *)

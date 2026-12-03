@@ -600,6 +600,27 @@ for value in '' printers example.com @example.com printers@ 'a b@example.com' 'a
     check "is-mailbox refuses $(printf '%q' "$value")" 1 "$RC"
 done
 
+# ------------------------------------------------------- MESSAGE_SIZE_LIMIT
+for pair in '=52428800' '50M=52428800' '30M=31457280' '30m=31457280' '31457280=31457280' \
+            '2048K=2097152' '1M=1048576' '150M=157286400' '030M=31457280'; do
+    value=${pair%%=*} expected=${pair#*=}
+    check "message-size '$value' is $expected bytes" "$expected" "$("$MODULE" message-size "$value" 2>&1)"
+done
+for value in 30 1023K 151M 157286401 30MB '30 M' 3.5M -1M 0 M abc 9999999999999M; do
+    RC=0; ERR=$("$MODULE" message-size "$value" 2>&1) || RC=$?
+    refused_like "message-size refuses '$value'" "FATAL: MESSAGE_SIZE_LIMIT .*"
+done
+
+# the rendered main.cf follows it, and graph mode's bounce_size_limit with it
+fresh
+MESSAGE_SIZE_LIMIT=$("$MODULE" message-size 30M) envsubst '${MESSAGE_SIZE_LIMIT}' \
+    < /usr/local/share/postfix-relay/main.cf.tmpl | grep '^message_size_limit' > /tmp/out
+check "main.cf.tmpl renders MESSAGE_SIZE_LIMIT" "message_size_limit = 31457280" "$(cat /tmp/out)"
+postconf -e message_size_limit=31457280
+FAILURE_NOTICE_MAILBOX=notices@example.com FAILURE_NOTICE_SENDER=noreply@example.com FAILURE_NOTICE_ATTACH_MESSAGE=yes \
+    /usr/local/bin/outbound-graph.sh setup >/dev/null 2>&1
+check "bounce_size_limit follows message_size_limit" 31457280 "$(postconf -h bounce_size_limit)"
+
 # outbound-graph.sh shares the rule, and it still decides there
 fresh
 FAILURE_NOTICE_MAILBOX=not-a-mailbox FAILURE_NOTICE_SENDER=noreply@example.com /usr/local/bin/outbound-graph.sh setup >/dev/null 2>/tmp/err

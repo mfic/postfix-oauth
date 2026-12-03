@@ -245,6 +245,8 @@ bad_config_suite() {
     check "boot refuses an unknown attachment setting" 'FATAL: FAILURE_NOTICE_ATTACH_MESSAGE must be yes or no' "$out"
     out=$(FIXTURES=./fixtures run_entrypoint TLS_MIN_VERSION=SSLv3)
     check "boot refuses an unknown TLS version" 'FATAL: TLS_MIN_VERSION must be' "$out"
+    out=$(FIXTURES=./fixtures run_entrypoint MESSAGE_SIZE_LIMIT=30)
+    check "boot refuses a message size under 1M" "FATAL: MESSAGE_SIZE_LIMIT '30' is 30 bytes, outside 1M to 150M" "$out"
     $ENTRYPOINT_COMPOSE down -v --remove-orphans >/dev/null 2>&1
 }
 
@@ -332,8 +334,13 @@ section_graph() {
 
 # ------------------------------------------- graph mode, notice with attachment
 section_notice_attachment() {
-    local decoded
-    boot_stack graph fixtures FAILURE_NOTICE_MAILBOX=notices@example.com FAILURE_NOTICE_SENDER=noreply@example.com FAILURE_NOTICE_ATTACH_MESSAGE=yes
+    local decoded out
+    boot_stack graph fixtures FAILURE_NOTICE_MAILBOX=notices@example.com FAILURE_NOTICE_SENDER=noreply@example.com FAILURE_NOTICE_ATTACH_MESSAGE=yes MESSAGE_SIZE_LIMIT=1M
+    check "MESSAGE_SIZE_LIMIT sets message_size_limit" '^1048576$' "$(docker exec "$RELAY" postconf -h message_size_limit)"
+    check "bounce_size_limit follows MESSAGE_SIZE_LIMIT" '^1048576$' "$(docker exec "$RELAY" postconf -h bounce_size_limit)"
+    out=$(smtp_dialogue local 25 'MAIL FROM:<printers@example.com> SIZE=2000000')
+    check "the relay advertises the limit" '250[- ]SIZE 1048576' "$out"
+    check "a client announcing a larger message gets 552" '^552 ' "$out"
 
     # about 120 KB, more than the 50 KB a bounce normally keeps. Submitted inside the
     # container, because SMTP dialogue arguments can't carry a message this long.

@@ -484,7 +484,20 @@ Docker only reads that file when it creates the container.
 
 ### Large scans
 
-The relay accepts messages up to 50 MB. In a live test on one tenant (November
+The relay accepts messages up to 50 MB. To change that, set `MESSAGE_SIZE_LIMIT`
+in `.env`, in bytes or with K or M (`30M`), from 1M to 150M, then run
+`docker compose up -d`. The limit applies to the message as the printer sends it,
+attachments already base64-encoded. In graph mode a failure notice with
+`FAILURE_NOTICE_ATTACH_MESSAGE=yes` attaches messages up to the same size.
+
+A printer sending a larger message gets `552` from the relay right away (at `MAIL
+FROM` if it announces the size, otherwise after the data), so the printer reports
+the failure itself. A refusal from Graph comes only after the relay has accepted
+the message, so the printer never hears of it; the relay can only send a failure
+notice. A limit no higher than what Graph delivers keeps oversize scans on the
+first path.
+
+In a live test on one tenant (November
 2026), Graph accepted and delivered attachments of 1, 2, 3, 5 and 10 MB. The 10 MB
 one was a 19 MB request, so Microsoft's documented 4 MB limit on Graph write
 requests did not apply to `sendMail` there. **The actual ceiling is unknown:**

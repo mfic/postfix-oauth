@@ -42,7 +42,8 @@ EOF
                 echo "FATAL: FAILURE_NOTICE_ATTACH_MESSAGE needs FAILURE_NOTICE_MAILBOX and FAILURE_NOTICE_SENDER" >&2
                 exit 1
             fi
-            # A bounce normally keeps only the first 50 KB of the failed message
+            # A bounce normally keeps only the first 50 KB of the failed message.
+            # message_size_limit is MESSAGE_SIZE_LIMIT, rendered before this runs.
             echo "bounce_size_limit = $(postconf -h message_size_limit)" >> /etc/postfix/main.cf
             ;;
         no) ;;

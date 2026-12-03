@@ -36,8 +36,13 @@ case "$TLS_MIN_VERSION" in
         exit 1 ;;
 esac
 
+# ------------------------------------------------------ largest message
+# MESSAGE_SIZE_LIMIT: bytes, or like 30M; default 50M. Its FATAL stops the boot.
+MESSAGE_SIZE_LIMIT=$(/usr/local/bin/config-tables.sh message-size "${MESSAGE_SIZE_LIMIT:-}")
+export MESSAGE_SIZE_LIMIT
+
 # ------------------------------------------------- render config templates
-envsubst '${POSTFIX_HOSTNAME} ${POSTFIX_DOMAIN} ${TRUSTED_NETWORKS} ${TLS_MIN_VERSION}' \
+envsubst '${POSTFIX_HOSTNAME} ${POSTFIX_DOMAIN} ${TRUSTED_NETWORKS} ${TLS_MIN_VERSION} ${MESSAGE_SIZE_LIMIT}' \
     < "$TEMPLATES/main.cf.tmpl" > /etc/postfix/main.cf
 
 # ------------------------- optional per-client and per-address mailboxes

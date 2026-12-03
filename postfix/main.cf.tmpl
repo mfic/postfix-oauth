@@ -12,7 +12,8 @@ biff = no
 compatibility_level = 3.6
 maillog_file = /dev/stdout
 smtpd_banner = $myhostname ESMTP
-message_size_limit = 52428800
+# MESSAGE_SIZE_LIMIT in .env, default 50M; graph mode's bounce_size_limit follows it
+message_size_limit = ${MESSAGE_SIZE_LIMIT}
 
 # who may relay without auth: config/trusted_networks
 mynetworks = 127.0.0.0/8 [::1]/128 ${TRUSTED_NETWORKS}
