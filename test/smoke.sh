@@ -515,7 +515,8 @@ section_graph_routes() {
 # ------------------------------------------------ graph mode, connector senders
 # fixtures-connector: alerts@ and erp@supplier.example go by SMTP to the mock MX
 # (mocksmtp, TLS with a certificate the relay trusts), parts@ via relay@ to Graph.
-connector_messages() { docker exec postfix-oauth-test-mocksmtp sh -c 'cat /state/messages/*.eml 2>/dev/null'; }
+# The mock stores the messages with CRLF. GNU grep has no \r, so the CRs go here.
+connector_messages() { docker exec postfix-oauth-test-mocksmtp sh -c 'cat /state/messages/*.eml 2>/dev/null' | tr -d '\r'; }
 connector_count() { docker exec postfix-oauth-test-mocksmtp sh -c 'ls /state/messages | wc -l'; }
 wait_connector() { # wait_connector <count>
     for _ in $(seq 1 20); do
@@ -539,7 +540,7 @@ section_graph_connector() {
     wait_connector 2
     msgs=$(connector_messages)
     check "connector: the message reaches the MX with its envelope sender" '^X-Mock-Mail-From: alerts@example\.com' "$msgs"
-    check "connector: with every envelope recipient" '^X-Mock-Rcpt-To: (user@example\.org hidden@example\.org|hidden@example\.org user@example\.org)\r?$' "$msgs"
+    check "connector: with every envelope recipient" '^X-Mock-Rcpt-To: (user@example\.org hidden@example\.org|hidden@example\.org user@example\.org)$' "$msgs"
     check "connector: over TLS" '^X-Mock-TLS: TLSv1\.[23]' "$msgs"
     absent "connector: never without TLS" '^X-Mock-TLS: none' "$msgs"
     check "connector: From unchanged, display name included" '^From: "Alert System" <alerts@example\.com>' "$msgs"
