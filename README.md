@@ -129,6 +129,28 @@ docker compose -f docker-compose.graph.yml up -d --build     # graph mode
 docker compose -f docker-compose.graph.yml logs -f    # watch for "token-refresher: new access token"
 ```
 
+#### Settings in `.env`
+
+`.env.example` lists them all with comments. The relay checks each one at start
+and refuses to start on a bad value, saying why in the log (`FATAL: ...`).
+Changes need `docker compose up -d`.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `COMPOSE_FILE` | — | The compose file, which sets the outbound mode: `docker-compose.graph.yml` or `docker-compose.smtp.yml`. Needed by `update.sh` (step 5) |
+| `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET` | — (required) | The app registration from step 1 |
+| `RELAY_MAILBOX` | — | smtp mode only (required there): the mailbox Postfix authenticates as (step 2b) |
+| `POSTFIX_HOSTNAME` | `mailrelay.local` | The name the relay announces in HELO and in its self-signed certificate |
+| `TLS_MIN_VERSION` | `TLSv1.2` | Oldest TLS version printers may use: `TLSv1`, `TLSv1.1`, `TLSv1.2` or `TLSv1.3` (step 4) |
+| `MESSAGE_SIZE_LIMIT` | `50M` | Largest message the relay accepts, in bytes or with K or M, 1M to 150M ([Large scans](#large-scans)) |
+| `FAILURE_NOTICE_MAILBOX`, `FAILURE_NOTICE_SENDER` | — | graph mode: who receives failure notices, and the mailbox they are sent as. Both or neither ([Failure notices](#failure-notices)) |
+| `FAILURE_NOTICE_ATTACH_MESSAGE` | `no` | graph mode: `yes` attaches the failed message to the notice |
+| `CONNECTOR_HOST` | — | The tenant's MX host, required for `connector` lines in `config/sender_routes` (step 3c) |
+| `CONNECTOR_PORT` | `25` | Port on `CONNECTOR_HOST` |
+| `CONNECTOR_CLIENT_CERT` | `no` | `yes` shows the relay's certificate, for a connector that identifies the relay by certificate (step 3c) |
+| `COMPOSE_PROFILES` | — | `letsencrypt` starts the certificate sidecar (step 4a) |
+| `LETSENCRYPT_SERVER` | production | Let's Encrypt's staging server URL, for a first test (step 4a) |
+
 ### 3a. Optional: give a printer its own mailbox
 
 Each line of `config/client_senders` maps a client to a mailbox:
@@ -233,6 +255,9 @@ CONNECTOR_HOST=example-com.mail.protection.outlook.com   # the tenant's MX host
   stays in the queue. No SASL is used, in either outbound mode.
 - **The relay needs outbound port 25** to the internet. Many networks and cloud
   providers block it.
+- **IPv4 first:** the relay tries the MX host's IPv4 addresses before its IPv6
+  ones, so a host without IPv6 routing doesn't log `Network is unreachable` for
+  every message.
 - **Exchange identifies the relay** in one of two ways:
   - **By IP**, for a fixed public egress IP. That needs nothing in the relay.
     Microsoft relays to outside recipients only for senders in an accepted
@@ -243,8 +268,9 @@ CONNECTOR_HOST=example-com.mail.protection.outlook.com   # the tenant's MX host
     such as a supplier's address, can only be relayed this way.
     [Microsoft says](https://learn.microsoft.com/en-us/purview/exchange-online-uses-tls-to-secure-email-connections)
     the certificate needs no clientAuth EKU, which Let's Encrypt has left out
-    since 2026. Whether Exchange trusts the Let's Encrypt chain for this is
-    untested.
+    since 2026. In a live test on one tenant (December 2026), Exchange accepted
+    a Let's Encrypt certificate without that EKU and relayed to outside
+    recipients.
 
 In Exchange Online PowerShell, one of these. Microsoft may create a new
 OnPremises connector disabled, so that support has to enable it:
@@ -437,7 +463,7 @@ and the running relay is left as it was:
 
 | File | Purpose |
 |---|---|
-| `.env` | Tenant/app credentials, hostname, `COMPOSE_FILE`, failure notice mailboxes |
+| `.env` | Tenant/app credentials, hostname, `COMPOSE_FILE` and the optional settings: see [Settings in `.env`](#settings-in-env) |
 | `update.sh` | Pulls, rebuilds and restarts a deployed relay |
 | `docker-compose.graph.yml` / `docker-compose.smtp.yml` | Same relay, outbound mode baked in via `OUTBOUND_MODE` |
 | `config/allowed_senders` | Sender whitelist (one address per line) — **required** |
@@ -474,9 +500,9 @@ Docker only reads that file when it creates the container.
   **deferred and retried**, other `4xx` (e.g. access denied by the scope above)
   **fail the message**. See [Failure notices](#failure-notices).
 - **A `504` can mean the message was sent anyway.** Microsoft's gateway answers
-  `504` after 30 seconds while `sendMail` may still complete behind it. In a live
-  test (December 2026) it did, and the retry delivered the message a second
-  time. The relay still retries, because bouncing could lose a message that was
+  `504` after 30 seconds while `sendMail` may still complete behind it. In live
+  tests (December 2026) it went both ways: one message arrived anyway, so the
+  retry delivered it a second time, and another did not arrive. The relay still retries, because bouncing could lose a message that was
   never sent. The log says so: `HTTP 504 from Graph, deferring - Graph may
   already have sent it, a retry can deliver it twice`. Mail sent through the
   Exchange connector (step 3c) can't have this problem.
@@ -497,18 +523,30 @@ the message, so the printer never hears of it; the relay can only send a failure
 notice. A limit no higher than what Graph delivers keeps oversize scans on the
 first path.
 
-In a live test on one tenant (November
-2026), Graph accepted and delivered attachments of 1, 2, 3, 5 and 10 MB. The 10 MB
-one was a 19 MB request, so Microsoft's documented 4 MB limit on Graph write
-requests did not apply to `sendMail` there. **The actual ceiling is unknown:**
-nothing above 10 MB has been tested, and other tenants or receiving mail systems
-may differ. A scan is base64-encoded in the MIME message, and the whole message is
-encoded again for Graph, so the request is about 1.8x the scan.
+What Graph delivers depends on the tenant and the sending mailbox. In live tests:
 
-A rejected message fails instead of retrying, and is logged with its size. A
-`413` is logged as `graph-send: MESSAGE TOO LARGE`, with the message and request
-sizes. Any other rejection also includes the sizes. Microsoft has not yet been
-seen refusing a message for its size, so the status code it uses is unconfirmed.
+| Attachment | Message | Graph request | Result |
+|---|---|---|---|
+| 1 to 10 MB | up to about 14 MB | up to 19 MB | delivered (tenant A, November 2026) |
+| 25 MB | 35.9 MB | 47.8 MB | delivered (tenant B, December 2026) |
+| 30 MB | 43.0 MB | 57.4 MB | delivered (tenant B) |
+| 50 MB | 71.7 MB | 95.7 MB | refused: `400 ErrorMessageSizeExceeded` (tenant B) |
+
+Microsoft's documented 4 MB limit on Graph write requests did not apply to
+`sendMail`. The 50 MB refusal came from the sending mailbox's submission limit
+(`MapiExceptionMaxSubmissionExceeded`), so the ceiling lies somewhere between 43
+and 71.7 MB on that tenant, and may differ on others or at the receiving end.
+
+**Set the limit by message size, not scan size.** A scan is base64-encoded in the
+MIME message, so the message is about 1.4x the scan (the Graph request about 1.9x),
+and `MESSAGE_SIZE_LIMIT` counts the message: with `30M`, the largest scan that gets
+through is about 21 MB. To let 30 MB scans through on tenant B, `43M` would be
+needed.
+
+A message Graph refuses fails instead of retrying, and is logged with its sizes.
+A size refusal seen so far is `HTTP 400 from Graph, bouncing (message ... bytes,
+request ... bytes)` with `ErrorMessageSizeExceeded` in the response. A `413` would
+be logged as `graph-send: MESSAGE TOO LARGE`.
 
 To check other sizes, send test mails (real ones, to a mailbox you can check):
 
