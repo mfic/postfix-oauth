@@ -11,7 +11,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
-SECTIONS=(graph notice-attachment trusted-networks bad-config graph-mapped older-tls
+SECTIONS=(graph notice-attachment trusted-networks bad-config graph-mapped graph-routes older-tls
     certificates letsencrypt smtp smtp-mapped)
 for name; do
     known=""
@@ -230,7 +230,7 @@ run_entrypoint() { # run_entrypoint [KEY=value]...
 bad_config_suite() {
     local name expected out status
     for name in bad-network:'trusted_networks: invalid entry' \
-        bad-mailbox:'client_senders: .*not in allowed_senders'; do
+        bad-mailbox:'client_senders: .*neither in allowed_senders'; do
         expected=${name#*:}
         out=$(FIXTURES="./fixtures-${name%%:*}" run_entrypoint)
         status=$?
@@ -444,6 +444,58 @@ section_graph_mapped() {
     check "failure notice gives the Graph failure" 'HTTP 403 from Graph' "$decoded"
     check "failure notice gives the original subject, decoded" 'Subject:  Prüfung fällt aus' "$decoded"
     absent "failure notice leaves out the message content" 'SCAN MARKER 9931' "$decoded"
+
+    cleanup
+}
+
+# -------------------------------------------------- graph mode, sender routes
+# fixtures-routes: reports@ is posted via relay@ as it is, erp@supplier.example is
+# rewritten to erp@ and posted via relay@, printer-lobby has a client mapping.
+section_graph_routes() {
+    local out sent decoded
+    boot_stack graph fixtures-routes
+
+    out=$(smtp_dialogue local 25 'MAIL FROM:<evil@nowhere.com>' 'RCPT TO:<user@example.org>')
+    check "routes: an unlisted sender is still rejected" '554 5\.7\.1 .*Sender address rejected' "$out"
+
+    reset_requests
+    out=$(smtp_dialogue local 25 'MAIL FROM:<reports@example.com>' 'RCPT TO:<user@example.org>' \
+        'DATA' 'From: "Report Server" <reports@example.com>' 'To: user@example.org' 'Subject: routed' '' 'ROUTE MARKER' '.')
+    check "routes: a routed address is accepted without allowed_senders" '250 2\.0\.0 Ok: queued' "$out"
+    wait_sendmail 1
+    sent=$(sendmail_requests | tail -1)
+    decoded=$(printf '%s' "$sent" | decoded_body)
+    check "routes: a routed address is posted via its mailbox" '/v1.0/users/relay@example.com/sendMail' "$sent"
+    check "routes: its From is unchanged" '^From: "Report Server" <reports@example\.com>' "$decoded"
+    check "routes: its body arrives" 'ROUTE MARKER' "$decoded"
+
+    reset_requests
+    out=$(smtp_dialogue local 25 'MAIL FROM:<erp@supplier.example>' 'RCPT TO:<user@example.org>' 'RCPT TO:<hidden@example.org>' \
+        'DATA' 'From: "ERP System" <erp@supplier.example>' 'Sender: erp@supplier.example' 'To: user@example.org' 'Subject: rewritten' '' 'REWRITE MARKER' '.')
+    check "routes: a rewritten address is accepted" '250 2\.0\.0 Ok: queued' "$out"
+    wait_sendmail 1
+    sent=$(sendmail_requests | tail -1)
+    decoded=$(printf '%s' "$sent" | decoded_body)
+    check "routes: the rewrite target is posted via its mailbox" '/v1.0/users/relay@example.com/sendMail' "$sent"
+    check "routes: From is rewritten, display name kept" '^From: "ERP System" <erp@example\.com>' "$decoded"
+    absent "routes: the old address is gone from the message" 'supplier\.example' "$decoded"
+    check "routes: an envelope-only recipient survives the rewrite" '^Bcc: hidden@example\.org' "$decoded"
+    check "routes: the rewritten body arrives" 'REWRITE MARKER' "$decoded"
+    check "routes: the log shows the rewrite transport" 'relay=address-rewrite' "$(docker logs "$RELAY" 2>&1)"
+
+    reset_requests
+    smtp_dialogue local 25 'MAIL FROM:<printers@example.com>' 'RCPT TO:<user@example.org>' \
+        'DATA' 'From: printers@example.com' 'To: user@example.org' 'Subject: plain' '' 'x' '.' >/dev/null
+    wait_sendmail 1
+    check "routes: an unrouted sender is posted as itself" '/v1.0/users/printers@example.com/sendMail' "$(sendmail_requests | tail -1)"
+
+    reset_requests
+    smtp_dialogue remote 587 "AUTH PLAIN $(auth_plain printer-lobby)" 'MAIL FROM:<erp@supplier.example>' 'RCPT TO:<user@example.org>' \
+        'DATA' 'From: erp@supplier.example' 'To: user@example.org' 'Subject: both' '' 'x' '.' >/dev/null
+    wait_sendmail 1
+    sent=$(sendmail_requests | tail -1)
+    check "routes: a client mapping wins over a sender route" '/v1.0/users/lobby@example.com/sendMail' "$sent"
+    check "routes: and its mailbox is in From" '^From: lobby@example\.com' "$(printf '%s' "$sent" | decoded_body)"
 
     cleanup
 }

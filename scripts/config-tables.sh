@@ -6,9 +6,11 @@
 #   access <config-dir>          allowed_senders and client_accounts into their
 #                                tables, trusted_networks checked. Prints the
 #                                value for mynetworks; logs go to stderr.
-#   client-senders <config-dir>  client_senders into its tables and the sender
-#                                policy. Changes main.cf, so run it once that is
-#                                rendered. Needs POSTFIX_HOSTNAME, as does access.
+#   sender-policy <config-dir>   sender_routes and client_senders into their
+#                                tables, the routes file for graph-send.sh and
+#                                the sender policy. Changes main.cf, so run it
+#                                once that is rendered. Needs POSTFIX_HOSTNAME,
+#                                as does access.
 #   is-mailbox <value>           exit 0 if the value is a mailbox address
 set -eu
 
@@ -109,9 +111,8 @@ is_account() { # is_account <config-dir> <name>
 }
 
 # Lines of "<ip-or-cidr|account> <mailbox>". A mapped client always sends as its
-# mailbox, whatever it puts in MAIL FROM or From. Without entries the policy in
-# main.cf stays untouched. A bad entry is fatal: skipping it would silently let
-# that client pick its own sender.
+# mailbox, whatever it puts in MAIL FROM or From. A bad entry is fatal: skipping
+# it would silently let that client pick its own sender.
 load_client_senders() { # load_client_senders <config-dir>
     local file=$1/client_senders line client mailbox extra cidr_problem
     read_entries "$file"
@@ -127,8 +128,8 @@ load_client_senders() { # load_client_senders <config-dir>
             || fatal "$file: expected '<ip-or-cidr|account> <mailbox>' for '$client'"
         is_mailbox "$mailbox" || fatal "$file: '$mailbox' is not a mailbox address"
         mailbox=${mailbox,,}
-        grep -qxF -- "$mailbox OK" /etc/postfix/allowed_senders \
-            || fatal "$file: '$mailbox' (for '$client') is not in allowed_senders"
+        is_sendable "$mailbox" \
+            || fatal "$file: '$mailbox' (for '$client') is neither in allowed_senders nor routed via a mailbox"
 
         if looks_like_ip "$client"; then
             printf '%s FILTER sender-rewrite:%s\n' "$client" "$mailbox" >> /etc/postfix/client_sender_filter.cidr
@@ -147,20 +148,122 @@ load_client_senders() { # load_client_senders <config-dir>
     postmap hash:/etc/postfix/client_sender_filter_accounts
     postmap hash:/etc/postfix/client_sender_accept_accounts
 
-    # FILTER does not end the restriction list, so a second pass accepts the
-    # mapped client. On a double match the last FILTER wins: account over IP.
-    postconf -e "smtpd_sender_restrictions = \
-check_client_access cidr:/etc/postfix/client_sender_filter.cidr, \
-check_sasl_access hash:/etc/postfix/client_sender_filter_accounts, \
-check_client_access cidr:/etc/postfix/client_sender_accept.cidr, \
-check_sasl_access hash:/etc/postfix/client_sender_accept_accounts, \
-check_sender_access hash:/etc/postfix/allowed_senders, reject"
-    # one pipe call per message, or Graph would deliver to the header recipients twice
-    postconf -e "sender-rewrite_destination_recipient_limit = 1000"
+    CLIENT_FILTERS="check_client_access cidr:/etc/postfix/client_sender_filter.cidr, \
+check_sasl_access hash:/etc/postfix/client_sender_filter_accounts, "
+    CLIENT_ACCEPTS="check_client_access cidr:/etc/postfix/client_sender_accept.cidr, \
+check_sasl_access hash:/etc/postfix/client_sender_accept_accounts, "
+    TRANSPORTS+=(sender-rewrite)
     echo "Loaded ${#mappings[@]} client sender mapping(s)." >&2
 }
 
-case "${1:?usage: config-tables.sh access|client-senders <config-dir>, or is-mailbox <value>}" in
+# Lines of "<address> via <mailbox>", "<address> rewrite <new-address>" or
+# "<address> rewrite <new-address> via <mailbox>". Each address is accepted at
+# MAIL FROM, from any client, without a line in allowed_senders.
+#   via      graph mode posts the message to <mailbox>/sendMail (sender routes
+#            file for graph-send.sh); envelope and headers stay as they are
+#   rewrite  envelope sender and From become <new-address>, the display name
+#            kept; with via, <new-address> is then posted via <mailbox>
+# A bad entry is fatal, as in client_senders. Runs before load_client_senders,
+# whose mailboxes may be routed addresses.
+load_sender_routes() { # load_sender_routes <config-dir>
+    local file=$1/sender_routes line address w1 v1 w2 v2 extra mailbox
+    local -A rewrite=() via=() route=()
+    local -a order=()
+    rm -f "$ROUTES_FILE"
+    read_entries "$file"
+    [ "${#ENTRIES[@]}" -gt 0 ] || return 0
+    local -a lines=("${ENTRIES[@]}")
+    for line in "${lines[@]}"; do
+        read -r address w1 v1 w2 v2 extra <<< "${line//$'\r'/}"
+        if [ "$w1" = via ] && [ -n "$v1" ] && [ -z "$w2" ]; then
+            via[${address,,}]=${v1,,}
+        elif [ "$w1" = rewrite ] && [ -n "$v1" ] && [ -z "$w2" ]; then
+            rewrite[${address,,}]=${v1,,}
+        elif [ "$w1" = rewrite ] && [ -n "$v1" ] && [ "$w2" = via ] && [ -n "$v2" ] && [ -z "$extra" ]; then
+            rewrite[${address,,}]=${v1,,}
+            via[${address,,}]=${v2,,}
+        else
+            fatal "$file: expected '<address> via <mailbox>', '<address> rewrite <new-address>' or '<address> rewrite <new-address> via <mailbox>' for '$address'"
+        fi
+        for mailbox in "$address" "$v1" ${v2:+"$v2"}; do
+            is_mailbox "$mailbox" || fatal "$file: '$mailbox' is not a mail address"
+        done
+        address=${address,,}
+        for mailbox in "${order[@]}"; do
+            [ "$mailbox" != "$address" ] || fatal "$file: '$address' is listed twice"
+        done
+        order+=("$address")
+    done
+
+    # graph-send.sh looks up the final envelope sender: the address itself, or
+    # what it is rewritten to
+    for address in "${order[@]}"; do
+        [ -n "${via[$address]+x}" ] || continue
+        mailbox=${rewrite[$address]-$address}
+        [ "${route[$mailbox]-${via[$address]}}" = "${via[$address]}" ] \
+            || fatal "$file: '$mailbox' is routed via both '${route[$mailbox]}' and '${via[$address]}'"
+        route[$mailbox]=${via[$address]}
+    done
+    for address in "${order[@]}"; do
+        [ -n "${rewrite[$address]+x}" ] || continue
+        mailbox=${rewrite[$address]}
+        [ "$mailbox" != "$address" ] || fatal "$file: '$address' is rewritten to itself"
+        [ -z "${rewrite[$mailbox]+x}" ] \
+            || fatal "$file: '$address' is rewritten to '$mailbox', which is rewritten itself"
+        [ -n "${route[$mailbox]+x}" ] || grep -qxF -- "$mailbox OK" /etc/postfix/allowed_senders \
+            || fatal "$file: '$mailbox' (for '$address') is neither in allowed_senders nor routed via a mailbox"
+    done
+
+    : > /etc/postfix/sender_route_filter
+    : > /etc/postfix/sender_route_accept
+    for address in "${order[@]}"; do
+        [ -z "${rewrite[$address]+x}" ] \
+            || printf '%s FILTER address-rewrite:%s\n' "$address" "${rewrite[$address]}" >> /etc/postfix/sender_route_filter
+        printf '%s OK\n' "$address" >> /etc/postfix/sender_route_accept
+    done
+    postmap hash:/etc/postfix/sender_route_filter
+    postmap hash:/etc/postfix/sender_route_accept
+    mkdir -p "${ROUTES_FILE%/*}"
+    for address in "${order[@]}"; do
+        mailbox=${rewrite[$address]-$address}
+        [ -z "${route[$mailbox]+x}" ] || printf '%s %s\n' "$mailbox" "${route[$mailbox]}"
+    done | sort -u > "$ROUTES_FILE"
+    chmod 644 "$ROUTES_FILE"
+
+    ROUTE_FILTER="check_sender_access hash:/etc/postfix/sender_route_filter, "
+    ROUTE_ACCEPT="check_sender_access hash:/etc/postfix/sender_route_accept, "
+    [ "${#rewrite[@]}" -eq 0 ] || TRANSPORTS+=(address-rewrite)
+    echo "Loaded ${#lines[@]} sender route(s)." >&2
+}
+
+# is_sendable <address>: in allowed_senders, or routed via a mailbox
+is_sendable() {
+    grep -qxF -- "$1 OK" /etc/postfix/allowed_senders \
+        || { [ -f "$ROUTES_FILE" ] && awk -v a="$1" '$1 == a { found = 1 } END { exit !found }' "$ROUTES_FILE"; }
+}
+
+# The sender policy for both mapping files. Without entries in either, the
+# policy in main.cf stays untouched. FILTER does not end the restriction list,
+# so a second pass accepts the mapped message. On a double match the last
+# FILTER wins, so the order is the precedence: account over IP over address.
+write_sender_policy() {
+    local transport
+    [ -n "$CLIENT_ACCEPTS$ROUTE_ACCEPT" ] || return 0
+    postconf -e "smtpd_sender_restrictions = \
+${ROUTE_FILTER}${CLIENT_FILTERS}${CLIENT_ACCEPTS}${ROUTE_ACCEPT}\
+check_sender_access hash:/etc/postfix/allowed_senders, reject"
+    # one pipe call per message, or Graph would deliver to the header recipients twice
+    for transport in "${TRANSPORTS[@]}"; do
+        postconf -e "${transport}_destination_recipient_limit = 1000"
+    done
+}
+
+# where graph-send.sh finds the routes: "<envelope-sender> <mailbox>" per line
+ROUTES_FILE=/etc/postfix-relay/sender_routes
+CLIENT_FILTERS="" CLIENT_ACCEPTS="" ROUTE_FILTER="" ROUTE_ACCEPT=""
+TRANSPORTS=()
+
+case "${1:?usage: config-tables.sh access|sender-policy <config-dir>, or is-mailbox <value>}" in
 
 access)
     load_allowed_senders "${2:?config directory}"
@@ -168,8 +271,10 @@ access)
     trusted_networks "$2"
     ;;
 
-client-senders)
-    load_client_senders "${2:?config directory}"
+sender-policy)
+    load_sender_routes "${2:?config directory}"
+    load_client_senders "$2"
+    write_sender_policy
     ;;
 
 is-mailbox)

@@ -1,0 +1,3 @@
+# Test fixture: sender whitelist for the sender route stack
+printers@example.com
+lobby@example.com

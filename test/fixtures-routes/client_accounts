@@ -1,0 +1,2 @@
+# Test fixture: printer-lobby has a mapped mailbox, which wins over a sender route
+printer-lobby TestSecret123!

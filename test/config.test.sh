@@ -34,7 +34,7 @@ check() { # check <name> <expected> <actual>
 
 # A new, valid minimum: one allowed sender and nothing else, as on a fresh container.
 fresh() {
-    rm -rf /config /etc/sasldb2 "$POSTFIX"/allowed_senders* "$POSTFIX"/client_sender_*
+    rm -rf /config /etc/sasldb2 "$POSTFIX"/allowed_senders* "$POSTFIX"/client_sender_* "$POSTFIX"/sender_route_* /etc/postfix-relay/sender_routes
     cp /tmp/main.cf.orig "$POSTFIX/main.cf"
     mkdir /config
     printf 'printers@example.com\n' > /config/allowed_senders
@@ -47,7 +47,7 @@ load() {
     MYNETWORKS=$("$MODULE" access "${1:-/config}" 2>/tmp/err) || RC=$?
     ERR=$(cat /tmp/err)
     if [ "$RC" -eq 0 ]; then
-        "$MODULE" client-senders "${1:-/config}" >/tmp/out 2>/tmp/err || RC=$?
+        "$MODULE" sender-policy "${1:-/config}" >/tmp/out 2>/tmp/err || RC=$?
         ERR="$ERR"$'\n'"$(cat /tmp/out /tmp/err)"
     fi
 }
@@ -390,7 +390,7 @@ refused "client_senders: no inline comments" "$BAD expected '<ip-or-cidr|account
 fresh; config allowed_senders "$MAPPED_ALLOWED"; config client_senders $'192.0.2.21 not-a-mailbox\n'; load
 refused "client_senders: not a mailbox" "$BAD 'not-a-mailbox' is not a mailbox address"
 fresh; config allowed_senders "$MAPPED_ALLOWED"; config client_senders $'192.0.2.21 not-listed@example.com\n'; load
-refused "client_senders: mailbox not in allowed_senders" "$BAD 'not-listed@example.com' (for '192.0.2.21') is not in allowed_senders"
+refused "client_senders: mailbox not in allowed_senders" "$BAD 'not-listed@example.com' (for '192.0.2.21') is neither in allowed_senders nor routed via a mailbox"
 fresh; config allowed_senders "$MAPPED_ALLOWED"; config client_senders $'printer-typo lobby@example.com\n'; load
 refused "client_senders: account without client_accounts" "$BAD account 'printer-typo' is not in client_accounts"
 fresh; config allowed_senders "$MAPPED_ALLOWED"; config client_accounts $'printer-lobby pw\n'; config client_senders $'printer-typo lobby@example.com\n'; load
@@ -405,6 +405,113 @@ fresh; config allowed_senders "$MAPPED_ALLOWED"; config client_senders $'192.168
 refused_like "client_senders: CIDR with host bits" "$BAD invalid IP entry: .*(warning|fatal).*"
 fresh; config allowed_senders "$MAPPED_ALLOWED"; config client_senders $'2001:zz8::1 lobby@example.com\n'; load
 refused_like "client_senders: bad IPv6" "$BAD invalid IP entry: .*(warning|fatal).*"
+
+# -------------------------------------------------------------- sender_routes
+ROUTES=/etc/postfix-relay/sender_routes
+ROUTE_ALLOWED=$'printers@example.com\nlobby@example.com\n'
+routes_absent() { # routes_absent <name>
+    check "$1" "" "$(ls "$POSTFIX"/sender_route_* "$ROUTES" 2>/dev/null)"
+}
+
+fresh; load
+routes_absent "sender_routes missing: no tables, no routes file"
+not_logged "sender_routes missing: no count logged" 'sender route'
+check "sender_routes missing: no rewrite transport limit" "" "$(postconf -nh address-rewrite_destination_recipient_limit 2>/dev/null)"
+
+fresh; config sender_routes $'# only a comment\r\n\r\n'; load
+accepted "sender_routes comment-only"
+routes_absent "sender_routes comment-only: no tables, no routes file"
+check "sender_routes comment-only: policy untouched" "$DEFAULT_RESTRICTIONS" "$(postconf -h smtpd_sender_restrictions)"
+
+fresh
+config allowed_senders "$ROUTE_ALLOWED"
+config sender_routes $'# heading\nREPORTS@example.com   via   Relay@Example.com\n\n  parts@example.com\tvia relay@example.com\nerp@supplier.example rewrite Erp@example.com via relay@example.com\r\nold@supplier.example rewrite printers@example.com\n'
+load
+accepted "sender_routes"
+check "sender_routes: rewrites in the filter table, lowercased" \
+    $'erp@supplier.example FILTER address-rewrite:erp@example.com\nold@supplier.example FILTER address-rewrite:printers@example.com' \
+    "$(table sender_route_filter)"
+check "sender_routes: every address in the accept table" \
+    $'reports@example.com OK\nparts@example.com OK\nerp@supplier.example OK\nold@supplier.example OK' "$(table sender_route_accept)"
+check "sender_routes: routes by final envelope sender, a rewrite by its target" \
+    $'erp@example.com relay@example.com\nparts@example.com relay@example.com\nreports@example.com relay@example.com' "$(cat "$ROUTES")"
+check "sender_routes: graph-send.sh, running as nobody, can read the routes" "644" "$(stat -c %a "$ROUTES")"
+check "sender_routes: postmap finds a rewrite, whatever its case" "FILTER address-rewrite:erp@example.com" \
+    "$(postmap -q ERP@supplier.example hash:$POSTFIX/sender_route_filter)"
+check "sender_routes: a routed address has no rewrite" "" "$(postmap -q reports@example.com hash:$POSTFIX/sender_route_filter)"
+check "sender_routes: postmap accepts a routed address" "OK" "$(postmap -q reports@example.com hash:$POSTFIX/sender_route_accept)"
+check "sender_routes: only whole addresses match" "" "$(postmap -q other@supplier.example hash:$POSTFIX/sender_route_accept)"
+check "sender_routes: exact sender policy" \
+    "check_sender_access hash:$POSTFIX/sender_route_filter, check_sender_access hash:$POSTFIX/sender_route_accept, check_sender_access hash:$POSTFIX/allowed_senders, reject" \
+    "$(postconf -h smtpd_sender_restrictions)"
+check "sender_routes: one pipe call per message" "1000" "$(postconf -h address-rewrite_destination_recipient_limit)"
+logged "sender_routes: count" "Loaded 4 sender route(s)."
+check "sender_routes: a listed address joins no other table" "" "$(postmap -q reports@example.com hash:$POSTFIX/allowed_senders)"
+
+fresh; config sender_routes $'reports@example.com via relay@example.com\n'; load
+accepted "sender_routes with routes only"
+check "sender_routes with routes only: empty filter table, same policy" \
+    "|check_sender_access hash:$POSTFIX/sender_route_filter, check_sender_access hash:$POSTFIX/sender_route_accept, check_sender_access hash:$POSTFIX/allowed_senders, reject" \
+    "$(table sender_route_filter)|$(postconf -h smtpd_sender_restrictions)"
+check "sender_routes with routes only: no rewrite transport limit" "" "$(postconf -nh address-rewrite_destination_recipient_limit 2>/dev/null)"
+
+fresh; config sender_routes $'erp@example.com via relay@example.com\nerp@supplier.example rewrite erp@example.com\n'; load
+accepted "sender_routes: a rewrite to an address routed on its own line"
+check "sender_routes: that address keeps its route" "erp@example.com relay@example.com" "$(cat "$ROUTES")"
+fresh; config sender_routes $'erp@example.com via relay@example.com\nerp@supplier.example rewrite erp@example.com via relay@example.com\n'; load
+accepted "sender_routes: the same route twice"
+
+# with client_senders the address filter goes first, so a client's FILTER wins
+fresh
+config allowed_senders "$ROUTE_ALLOWED"
+config client_accounts $'printer-lobby pw-lobby\n'
+config client_senders $'printer-lobby reports@example.com\n'
+config sender_routes $'reports@example.com via relay@example.com\nerp@supplier.example rewrite printers@example.com\n'
+load
+accepted "sender_routes with client_senders, mapped to a routed address"
+check "sender_routes with client_senders: exact sender policy, address filter first" \
+    "check_sender_access hash:$POSTFIX/sender_route_filter, check_client_access cidr:$POSTFIX/client_sender_filter.cidr, check_sasl_access hash:$POSTFIX/client_sender_filter_accounts, check_client_access cidr:$POSTFIX/client_sender_accept.cidr, check_sasl_access hash:$POSTFIX/client_sender_accept_accounts, check_sender_access hash:$POSTFIX/sender_route_accept, check_sender_access hash:$POSTFIX/allowed_senders, reject" \
+    "$(postconf -h smtpd_sender_restrictions)"
+check "sender_routes with client_senders: every transport limited" "1000 1000" \
+    "$(postconf -h sender-rewrite_destination_recipient_limit address-rewrite_destination_recipient_limit | tr '\n' ' ' | sed 's/ $//')"
+
+fresh; config sender_routes "${BOM}reports@example.com via relay@example.com"; load
+check "sender_routes with a BOM and no final newline" "reports@example.com relay@example.com" "$(cat "$ROUTES")"
+
+fresh; config sender_routes $'reports@example.com via relay@example.com\n'; load; config sender_routes $'# gone\n'; load
+check "sender_routes: a restart forgets removed routes" "" "$(ls "$ROUTES" 2>/dev/null)"
+
+BAD="FATAL: /config/sender_routes:"
+FORMAT="expected '<address> via <mailbox>', '<address> rewrite <new-address>' or '<address> rewrite <new-address> via <mailbox>'"
+for line in 'reports@example.com' 'reports@example.com relay@example.com' 'reports@example.com via' \
+    'reports@example.com via relay@example.com extra' 'reports@example.com via relay@example.com # note' \
+    'reports@example.com rewrite' 'reports@example.com via relay@example.com rewrite printers@example.com' \
+    'reports@example.com rewrite printers@example.com via' 'reports@example.com rewrite printers@example.com via relay@example.com extra' \
+    'reports@example.com VIA relay@example.com'; do
+    fresh; config sender_routes "$line"$'\n'; load
+    refused "sender_routes: bad line '$line'" "$BAD $FORMAT for 'reports@example.com'"
+done
+fresh; config sender_routes $'example.com via relay@example.com\n'; load
+refused "sender_routes: a domain is no address" "$BAD 'example.com' is not a mail address"
+fresh; config sender_routes $'reports@example.com via relay\n'; load
+refused "sender_routes: a via that is no mailbox" "$BAD 'relay' is not a mail address"
+fresh; config sender_routes $'erp@supplier.example rewrite erp\n'; load
+refused "sender_routes: a rewrite that is no address" "$BAD 'erp' is not a mail address"
+fresh; config sender_routes $'reports@example.com via relay@example.com\nREPORTS@example.com via other@example.com\n'; load
+refused "sender_routes: an address twice, whatever its case" "$BAD 'reports@example.com' is listed twice"
+fresh; config sender_routes $'erp@supplier.example rewrite ERP@supplier.example via relay@example.com\n'; load
+refused "sender_routes: rewritten to itself" "$BAD 'erp@supplier.example' is rewritten to itself"
+fresh; config sender_routes $'a@supplier.example rewrite b@supplier.example via relay@example.com\nb@supplier.example rewrite printers@example.com\n'; load
+refused "sender_routes: rewritten to a rewritten address" "$BAD 'a@supplier.example' is rewritten to 'b@supplier.example', which is rewritten itself"
+fresh; config sender_routes $'erp@supplier.example rewrite erp@example.com\n'; load
+refused "sender_routes: rewrite target neither allowed nor routed" "$BAD 'erp@example.com' (for 'erp@supplier.example') is neither in allowed_senders nor routed via a mailbox"
+fresh; config sender_routes $'erp@example.com via relay@example.com\nerp@supplier.example rewrite erp@example.com via other@example.com\n'; load
+refused "sender_routes: two routes for one address" "$BAD 'erp@example.com' is routed via both 'relay@example.com' and 'other@example.com'"
+fresh; config client_senders $'192.0.2.21 erp@supplier.example\n'; config sender_routes $'erp@supplier.example rewrite printers@example.com\n'; load
+refused "sender_routes: a rewritten address is no client mailbox" "FATAL: /config/client_senders: 'erp@supplier.example' (for '192.0.2.21') is neither in allowed_senders nor routed via a mailbox"
+fresh; config sender_routes $'reports@example.com via relay@example.com\nbad line\n'; load
+refused "sender_routes: a bad line leaves no routes file behind" "$BAD $FORMAT for 'bad'"
+check "sender_routes: no routes file after a FATAL" "" "$(ls "$ROUTES" 2>/dev/null)"
 
 # ------------------------------------------------------------- the interface
 fresh; mkdir /tmp/elsewhere; printf 'one@example.com\n' > /tmp/elsewhere/allowed_senders; load /tmp/elsewhere

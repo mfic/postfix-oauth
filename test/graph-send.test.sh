@@ -346,6 +346,41 @@ check "postmaster notice is never mailed" "$before" "$(grep -c sendMail "$TMP/re
 check "postmaster notice exits 69" "69" "$(cat "$TMP/exit")"
 MIME=$'From: printers@example.com\r\nTo: user@example.org\r\nSubject: scan\r\n\r\nhello scan\r\n'
 
+# --- a sender route posts as another mailbox, headers untouched --------------
+printf 'reports@example.com relay@example.com\nnoreply@example.com relay@example.com\n' > "$TMP/routes"
+export SENDER_ROUTES="$TMP/routes"
+MIME=$'From: "Reports" <reports@example.com>\r\nTo: user@example.org\r\nSubject: routed\r\n\r\nrouted body\r\n'
+run_send reports@example.com user@example.org
+check "routed sender exits 0" "0" "$(cat "$TMP/exit")"
+check "routed sender is posted to its mailbox" "/v1.0/users/relay@example.com/sendMail" "$(req_field path)"
+req_field body | base64 -d > "$TMP/decoded" 2>/dev/null
+printf '%s' "$MIME" > "$TMP/expected"
+if cmp -s "$TMP/expected" "$TMP/decoded"; then
+    echo "PASS: routed message is posted unchanged, From included"; pass=$((pass+1))
+else
+    echo "FAIL: routed message is posted unchanged, From included:"; cat "$TMP/decoded"; fail=$((fail+1))
+fi
+run_send REPORTS@Example.com user@example.org
+check "a route matches whatever the sender's case" "/v1.0/users/relay@example.com/sendMail" "$(req_field path)"
+run_send printers@example.com user@example.org
+check "an unrouted sender is posted as itself" "/v1.0/users/printers@example.com/sendMail" "$(req_field path)"
+echo 403 > "$TMP/status"
+run_send reports@example.com user@example.org
+check "a refused routed message bounces" "69" "$(cat "$TMP/exit")"
+if grep -q 'graph-send: reports@example.com via relay@example.com: HTTP 403 from Graph, bouncing' "$TMP/stderr"; then
+    echo "PASS: the log names the sender and the mailbox it was posted via"; pass=$((pass+1))
+else
+    echo "FAIL: the log names the sender and the mailbox it was posted via: $(cat "$TMP/stderr")"; fail=$((fail+1))
+fi
+echo 202 > "$TMP/status"
+run_notice MAILER-DAEMON
+check "a failure notice sender is routed too" "/v1.0/users/relay@example.com/sendMail" "$(req_field path)"
+rm -f "$TMP/routes"
+run_send reports@example.com user@example.org
+check "without a routes file every sender is posted as itself" "/v1.0/users/reports@example.com/sendMail" "$(req_field path)"
+unset SENDER_ROUTES
+MIME=$'From: printers@example.com\r\nTo: user@example.org\r\nSubject: scan\r\n\r\nhello scan\r\n'
+
 # --- graph-size-test.sh reports what Graph accepts --------------------------
 printf '#!/bin/bash\nexec bash scripts/graph-send.sh "$@"\n' > "$TMP/graph-send"
 chmod +x "$TMP/graph-send"

@@ -2,6 +2,7 @@
 config/allowed_senders
 config/client_accounts
 config/client_senders
+config/sender_routes
 config/trusted_networks
 config/tls/
 cloudflare.ini

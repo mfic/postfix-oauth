@@ -3,15 +3,17 @@
 # Graph sendMail API. Called as: graph-send.sh <envelope-sender> <recipient>...
 # with the raw MIME message on stdin.
 #
-# TOKEN_FILE and GRAPH_ENDPOINT can be overridden, e.g. for tests. Postfix
-# runs pipe commands with a scrubbed environment, so in the container these
-# come from the env file written by outbound-graph.sh.
+# TOKEN_FILE, GRAPH_ENDPOINT and SENDER_ROUTES can be overridden, e.g. for tests.
+# Postfix runs pipe commands with a scrubbed environment, so in the container the
+# first two come from the env file written by outbound-graph.sh, and the routes
+# are where config-tables.sh writes them.
 set -u
 
 [ -f /etc/postfix-relay/graph-send.env ] && . /etc/postfix-relay/graph-send.env
 
 TOKEN_FILE="${TOKEN_FILE:-/etc/tokens/token}"
 GRAPH_ENDPOINT="${GRAPH_ENDPOINT:-https://graph.microsoft.com/v1.0}"
+SENDER_ROUTES="${SENDER_ROUTES:-/etc/postfix-relay/sender_routes}"
 
 sender=$1
 shift
@@ -65,6 +67,18 @@ case "$sender" in
         fi ;;
 esac
 
+# A sender route (config/sender_routes, "<sender> <mailbox>" per line) posts the
+# message as another mailbox, e.g. one with Send As on a group. The headers stay
+# as they are, so Exchange checks the From against that mailbox's rights.
+mailbox=$sender
+if [ -f "$SENDER_ROUTES" ]; then
+    routed=$(awk -v s="${sender,,}" '$1 == s { print $2; exit }' "$SENDER_ROUTES")
+    if [ -n "$routed" ]; then
+        mailbox=$routed
+        log_prefix="${log_prefix}$sender via $mailbox: "
+    fi
+fi
+
 if ! token=$(cat "$TOKEN_FILE" 2>/dev/null) || [ -z "$token" ]; then
     echo "graph-send: no access token at $TOKEN_FILE, deferring" >&2
     exit 75
@@ -99,7 +113,7 @@ fi
 
 post_message() {
     status=$(base64 -w0 < "$msg" | curl -s -o "$response" -w '%{http_code}' -X POST \
-        "$GRAPH_ENDPOINT/users/$sender/sendMail" \
+        "$GRAPH_ENDPOINT/users/$mailbox/sendMail" \
         -H "@$auth_header" \
         -H "Content-Type: text/plain" \
         --data-binary @-)

@@ -1,0 +1,21 @@
+# Optional per-address routes. One line per sender address, in one of three forms:
+#
+#   <address> via <mailbox>
+#       graph mode posts the message to <mailbox> (POST /users/<mailbox>/sendMail),
+#       with envelope and headers as they are. For an address <mailbox> has
+#       Send As on, such as a group. Not for an alias of <mailbox>: Exchange
+#       replaced its From with the primary address (README step 3b).
+#   <address> rewrite <new-address>
+#       envelope sender and From become <new-address>, the From display name is
+#       kept, Sender is removed. <new-address> must be in allowed_senders.
+#   <address> rewrite <new-address> via <mailbox>
+#       both: rewritten, then <new-address> is posted to <mailbox>.
+#
+# A listed address is accepted at MAIL FROM from any client that may relay,
+# without a line in allowed_senders. A client in client_senders always sends as
+# its own mailbox, even with a listed address. In smtp mode, "via" changes
+# nothing. A bad line, or an address listed twice, stops the relay at startup.
+# Copy to config/sender_routes and edit. Delete/leave empty to disable.
+reports@example.com     via relay@example.com
+parts@example.com       via relay@example.com
+erp@supplier.example    rewrite erp@example.com via relay@example.com

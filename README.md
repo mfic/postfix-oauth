@@ -16,6 +16,11 @@ predefined list.
 mailbox, whatever it has configured. Its MAIL FROM is not checked against the
 list, because it is replaced by that mailbox. See [step 3a](#3a-optional-give-a-printer-its-own-mailbox).
 
+**Per-address routes (optional):** an address listed in `config/sender_routes`
+is accepted from any client and, in graph mode, posted via another mailbox
+(one with Send As on that address) with its headers unchanged, or rewritten to
+another address first. See [step 3b](#3b-optional-route-a-sender-address-via-another-mailbox).
+
 ## Two outbound modes, one image
 
 Outbound to Microsoft 365 there are two variants; pick one by starting the
@@ -24,7 +29,7 @@ identical in both.
 
 | | `docker-compose.graph.yml` (recommended) | `docker-compose.smtp.yml` |
 |---|---|---|
-| Transport | HTTPS: Graph `sendMail` per message (`POST /users/{envelope-sender}/sendMail`) | SMTP submission to `smtp.office365.com:587` with XOAUTH2 (`sasl-xoauth2`) |
+| Transport | HTTPS: Graph `sendMail` per message (`POST /users/{envelope-sender}/sendMail`, or a route's mailbox) | SMTP submission to `smtp.office365.com:587` with XOAUTH2 (`sasl-xoauth2`) |
 | Entra permission | None: `Application Mail.Send` is granted in Exchange Online instead | Office 365 Exchange Online → Application → `SMTP.SendAsApp` |
 | Exchange setup | Service principal + scoped role assignment (RBAC for Applications) | Service principal + mailbox permission + SendAs grants, SMTP AUTH enabled on the mailbox |
 | `.env` extras | — | `RELAY_MAILBOX` |
@@ -83,9 +88,11 @@ with `-RecipientAdministrativeUnitScope <ADMIN_UNIT_ID>`.
   `Test-ServicePrincipalAuthorization` bypasses that cache, so it can succeed
   while the relay still gets the old result.
 
-Every address in `config/allowed_senders` must be a mailbox (or an alias of
-one — sending from aliases additionally needs `Set-OrganizationConfig
--SendFromAliasEnabled $true`) covered by that scope.
+Every address in `config/allowed_senders` must be a mailbox covered by that
+scope. The relay posts to `/users/{envelope-sender}/sendMail`. For an address
+that is not a mailbox in the scope, such as a group, give a scoped mailbox Send As
+on it and route the address via that mailbox ([step 3b](#3b-optional-route-a-sender-address-via-another-mailbox)).
+**Aliases (proxy addresses) don't work this way:** see step 3b.
 
 ### 2b. Exchange Online for smtp mode: register the service principal
 
@@ -114,6 +121,7 @@ cp config/allowed_senders.example config/allowed_senders
 cp config/trusted_networks.example config/trusted_networks   # optional
 cp config/client_accounts.example config/client_accounts     # optional
 cp config/client_senders.example config/client_senders       # optional, see 3a
+cp config/sender_routes.example config/sender_routes         # optional, see 3b
 
 docker compose -f docker-compose.graph.yml up -d --build     # graph mode
 # or: docker compose -f docker-compose.smtp.yml up -d --build (needs RELAY_MAILBOX)
@@ -138,7 +146,8 @@ printer-lobby    printers@example.com
   `allowed_senders`. With no entries the relay's policy is unchanged.
 - If both an IP and an account match, the account wins. Among IP entries, the
   first match wins.
-- Each mailbox must be in `allowed_senders`, each account in `client_accounts`,
+- Each mailbox must be in `allowed_senders` or routed in `sender_routes`
+  (step 3b), each account in `client_accounts`,
   and an IP must be a valid address or CIDR. Otherwise the relay refuses to
   start, because a skipped line would let that client choose its own sender.
 - The file grants no relay access: a listed IP still has to be in
@@ -151,6 +160,52 @@ printer-lobby    printers@example.com
 
 A mapped message appears in the log twice: under its first queue ID with
 `relay=sender-rewrite`, then under a new ID with `from=<mailbox>`.
+
+### 3b. Optional: route a sender address via another mailbox
+
+For senders that can't be posted to Graph as themselves, such as an M365 group,
+a shared mailbox kept out of the scope, or a foreign domain. Each line of
+`config/sender_routes` lists one sender address:
+
+```
+reports@example.com    via relay@example.com
+parts@example.com      via relay@example.com
+erp@supplier.example   rewrite erp@example.com via relay@example.com
+```
+
+- **`via <mailbox>`**: in graph mode the message is posted to
+  `/users/<mailbox>/sendMail`. Envelope and headers stay as they are. Only the
+  mailbox needs to be in the step 2a scope. If Graph refuses, the log line names
+  both addresses: `graph-send: parts@example.com via relay@example.com: HTTP 403 ...`.
+  What one tenant did in a live test (December 2026):
+  - **Send As works:** the mailbox has Send As on the address (an M365 group,
+    outside the scope). The recipient saw the original From, display name included.
+  - **An alias does not:** the address is a proxy address of the mailbox, with
+    `SendFromAliasEnabled` on for 18 minutes. Graph accepted it, but the
+    recipient saw the mailbox's primary address and no display name. Whether
+    the setting just hadn't applied yet is unknown. Use a separate shared
+    mailbox with Send As instead of an alias.
+- **`rewrite <new-address>`**: the envelope sender and From become
+  `<new-address>` and Sender is removed. Unlike step 3a, **the From display name
+  is kept**. Reply-To is left alone. `<new-address>` must be in
+  `allowed_senders` or have a route of its own. With `via <mailbox>` on the same
+  line, it is posted via that mailbox.
+- The route applies to the **final** envelope sender. So a rewrite target, a
+  step 3a mailbox and `FAILURE_NOTICE_SENDER` are routed too if listed.
+- A listed address is accepted at MAIL FROM **without a line in
+  `allowed_senders`**, from every client that may relay. The file grants no
+  relay access, and the `via` mailbox needs no line in `allowed_senders`.
+- **A client mapping (step 3a) wins:** a mapped client sends as its mailbox,
+  even with a listed address.
+- Addresses match whole and regardless of case. There are no domain wildcards.
+- The relay refuses to start on a bad line, an address listed twice, a rewrite
+  to itself or to an address that is rewritten itself, a rewrite target that is
+  neither allowed nor routed, or two different `via` for the same address.
+- In smtp mode, `via` changes nothing: all mail authenticates as
+  `RELAY_MAILBOX`, which needs SendAs on each address (step 2b). Rewrites still apply.
+
+A rewritten message appears in the log twice, as in step 3a, with
+`relay=address-rewrite`.
 
 ### 4. Point the printers at it
 
@@ -325,18 +380,19 @@ and the running relay is left as it was:
 | `config/trusted_networks` | Optional IPs/CIDRs that may relay without authentication (one per line) |
 | `config/client_accounts` | Optional `user password` lines for SASL accounts |
 | `config/client_senders` | Optional `client mailbox` lines giving a printer its own sender (step 3a) |
+| `config/sender_routes` | Optional per-address lines: post via another mailbox, or rewrite the sender (step 3b) |
 | `config/tls/cert.pem` + `key.pem` | Optional real TLS cert (self-signed otherwise, see step 4) |
 | `cloudflare.ini` | Optional Cloudflare token for the Let's Encrypt sidecar (step 4a), mounted only into the sidecar |
 | `postfix/main.cf.tmpl`, `postfix/master.cf` | The Postfix policy — rendered/copied at startup, linted with `postfix check` |
 | `scripts/entrypoint.sh` | Container start: renders the Postfix config, runs the mode adapter's `setup`, starts the token refresher and Postfix |
 | `scripts/config-tables.sh` | The one reader of `config/`: checks each file and turns it into Postfix tables, SASL accounts and the sender policy |
 | `scripts/outbound-graph.sh` / `scripts/outbound-smtp.sh` | Outbound-mode adapters: each owns its mode's Postfix config, aux services, OAuth scope, and token store |
-| `scripts/graph-send.sh` | graph mode pipe transport: posts one queued message to Graph `sendMail` |
+| `scripts/graph-send.sh` | graph mode pipe transport: posts one queued message to Graph `sendMail`, as the envelope sender or the mailbox it is routed via |
 | `scripts/failure-notice.sh` | graph mode: turns a Postfix bounce into the plain text failure notice that `graph-send.sh` posts |
 | `scripts/graph-size-test.sh` | graph mode: sends real test mails to find which scan sizes Microsoft accepts |
 | `scripts/tls-cert.sh` | Chooses the certificate Postfix serves and loads a new one when it changes |
 | `scripts/letsencrypt-renew.sh` | Runs in the certbot sidecar: obtains and renews the Let's Encrypt certificate. `.dockerignore` keeps it out of the relay image |
-| `scripts/sender-rewrite.sh` | Pipe transport for mapped clients: overwrites the sender, then re-injects the message |
+| `scripts/sender-rewrite.sh` | Pipe transport for mapped clients and rewritten addresses: overwrites the sender, then re-injects the message |
 | `scripts/fetch-token.sh` | One-shot Entra ID token fetch; hands the token to the mode adapter (used at startup and by the refresher loop) |
 | `scripts/token-refresher.sh` | Background loop: calls `fetch-token.sh`, sleeps until well before expiry, repeats |
 
@@ -551,8 +607,8 @@ both modes:
 
 - `554 ... Sender address rejected: Access denied` on the relay → sender not in
   `config/allowed_senders`.
-- `FATAL: /config/client_senders: ...` or `FATAL: /config/trusted_networks: ...` at
-  startup → fix the named line.
+- `FATAL: /config/client_senders: ...`, `FATAL: /config/sender_routes: ...` or
+  `FATAL: /config/trusted_networks: ...` at startup → fix the named line.
 - `FATAL: /config/allowed_senders ...` at startup → the file holds no address, so
   the relay would reject every sender.
 - `554 5.5.0 Error: SMTP protocol synchronization` → the client sent before the

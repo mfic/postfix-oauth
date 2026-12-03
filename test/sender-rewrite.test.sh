@@ -27,9 +27,9 @@ check() { # check <name> <expected> <actual>
     fi
 }
 
-rewrite() { # rewrite <message>; leaves the result in $TMP/out, exit code in $TMP/exit
+rewrite() { # rewrite <message> [option]...; leaves the result in $TMP/out, exit code in $TMP/exit
     printf '%s' "$1" | SENDMAIL="$TMP/sendmail" \
-        bash scripts/sender-rewrite.sh box@example.com user@example.org hidden@example.org 2>/dev/null
+        bash scripts/sender-rewrite.sh "${@:2}" box@example.com user@example.org hidden@example.org 2>/dev/null
     echo "$?" > "$TMP/exit"
 }
 
@@ -46,6 +46,26 @@ check "adds a From when the printer sent none" \
 
 rewrite $'FROM: a@nowhere.com\nFrom: b@nowhere.com\nTo: user@example.org\n\nbody\n'
 check "replaces every From, whatever its case, with a single one" \
+    $'From: box@example.com\nTo: user@example.org\n\nbody' "$(cat "$TMP/out")"
+
+# --keep-name, as a rewrite in config/sender_routes calls it
+rewrite $'From: "Parts, Sales"\n <parts@example.com>\nTo: user@example.org\n\nbody\n' --keep-name
+check "keeps a folded, quoted display name" \
+    $'From: "Parts, Sales" <box@example.com>\nTo: user@example.org\n\nbody' "$(cat "$TMP/out")"
+check "with the mailbox as envelope sender" \
+    "-G -i -f box@example.com -- user@example.org hidden@example.org" "$(cat "$TMP/args")"
+
+rewrite $'From: =?utf-8?Q?J=C3=BCrgen?= <j@example.com>\r\nTo: user@example.org\r\n\r\nbody\r\n' --keep-name
+# only the From line: some awks on Windows drop every CR by themselves
+check "keeps an encoded display name, without the CR" \
+    'From: =?utf-8?Q?J=C3=BCrgen?= <box@example.com>' "$(head -1 "$TMP/out")"
+
+rewrite $'From: parts@example.com\nTo: user@example.org\n\nbody\n' --keep-name
+check "a From without a display name stays without one" \
+    $'From: box@example.com\nTo: user@example.org\n\nbody' "$(cat "$TMP/out")"
+
+rewrite $'From: A <a@example.com>, B <b@example.com>\nTo: user@example.org\n\nbody\n' --keep-name
+check "drops the name of a From with two addresses" \
     $'From: box@example.com\nTo: user@example.org\n\nbody' "$(cat "$TMP/out")"
 
 echo 75 > "$TMP/sendmail-status"

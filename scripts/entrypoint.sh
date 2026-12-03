@@ -40,9 +40,10 @@ esac
 envsubst '${POSTFIX_HOSTNAME} ${POSTFIX_DOMAIN} ${TRUSTED_NETWORKS} ${TLS_MIN_VERSION}' \
     < "$TEMPLATES/main.cf.tmpl" > /etc/postfix/main.cf
 
-# ------------------------------------------- optional per-client mailboxes
-# config/client_senders. Changes main.cf, so it comes after the render above.
-/usr/local/bin/config-tables.sh client-senders /config
+# ------------------------- optional per-client and per-address mailboxes
+# config/client_senders and config/sender_routes. Changes main.cf, so it comes
+# after the render above.
+/usr/local/bin/config-tables.sh sender-policy /config
 
 mkdir -p /etc/tokens
 "$OUTBOUND_ADAPTER" setup

@@ -1,0 +1,3 @@
+# Test fixture: reports@ is posted via relay@ unchanged, erp@supplier.example is rewritten
+reports@example.com via relay@example.com
+erp@supplier.example rewrite erp@example.com via relay@example.com
