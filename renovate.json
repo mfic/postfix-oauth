@@ -14,6 +14,11 @@
       "enabled": false
     },
     {
+      "description": "Minor and patch updates merge by themselves once CI passes. Major updates still wait for a review.",
+      "matchUpdateTypes": ["minor", "patch"],
+      "automerge": true
+    },
+    {
       "description": "GitHub Actions bumps are safe to batch.",
       "matchManagers": ["github-actions"],
       "groupName": "github actions"
