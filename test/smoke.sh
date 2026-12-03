@@ -11,7 +11,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
-SECTIONS=(graph notice-attachment trusted-networks bad-config graph-mapped graph-routes older-tls
+SECTIONS=(graph notice-attachment trusted-networks bad-config graph-mapped graph-routes graph-connector older-tls
     certificates letsencrypt smtp smtp-mapped)
 for name; do
     known=""
@@ -31,7 +31,7 @@ cleanup() {
     [ -n "$COMPOSE" ] && $COMPOSE down -v >/dev/null 2>&1
     COMPOSE=""
     $ENTRYPOINT_COMPOSE down -v --remove-orphans >/dev/null 2>&1
-    rm -rf test/.tls-fixtures test/.relay.env
+    rm -rf test/.tls-fixtures test/.connector-fixtures test/.relay.env
 }
 trap cleanup EXIT
 # Without this bash carries on after Ctrl-C if the interrupted command didn't die of the
@@ -268,9 +268,14 @@ restart_relay() {
     wait_smtpd
 }
 make_cert() { # make_cert <dir> <name>
+    local conf=()
     mkdir -p "$1"
-    MSYS_NO_PATHCONV=1 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=$2" \
-        -keyout "$1/key.pem" -out "$1/cert.pem" 2>/dev/null
+    # an OPENSSL_CONF naming a missing file, as some Windows installers leave behind,
+    # makes openssl req fail; its built-in default works
+    [ -z "${OPENSSL_CONF:-}" ] || [ -f "$OPENSSL_CONF" ] || conf=(-u OPENSSL_CONF)
+    MSYS_NO_PATHCONV=1 env "${conf[@]}" openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=$2" \
+        -keyout "$1/key.pem" -out "$1/cert.pem" 2>/dev/null \
+        || { echo "FAIL: openssl could not make a test certificate for $2" >&2; exit 1; }
 }
 
 cloudflare_state() {
@@ -496,6 +501,66 @@ section_graph_routes() {
     sent=$(sendmail_requests | tail -1)
     check "routes: a client mapping wins over a sender route" '/v1.0/users/lobby@example.com/sendMail' "$sent"
     check "routes: and its mailbox is in From" '^From: lobby@example\.com' "$(printf '%s' "$sent" | decoded_body)"
+
+    cleanup
+}
+
+# ------------------------------------------------ graph mode, connector senders
+# fixtures-connector: alerts@ and erp@supplier.example go by SMTP to the mock MX
+# (mocksmtp, TLS with a certificate the relay trusts), parts@ via relay@ to Graph.
+connector_messages() { docker exec postfix-oauth-test-mocksmtp sh -c 'cat /state/messages/*.eml 2>/dev/null'; }
+connector_count() { docker exec postfix-oauth-test-mocksmtp sh -c 'ls /state/messages | wc -l'; }
+wait_connector() { # wait_connector <count>
+    for _ in $(seq 1 20); do
+        [ "$(connector_count)" -ge "$1" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+section_graph_connector() {
+    local out msgs
+    make_cert test/.connector-fixtures mocksmtp
+    EXTRA_COMPOSE="-f test/compose.connector.test.yml" \
+        boot_stack graph fixtures-connector FAILURE_NOTICE_MAILBOX=notices@example.com FAILURE_NOTICE_SENDER=noreply@example.com
+
+    reset_requests
+    out=$(smtp_dialogue local 25 'MAIL FROM:<alerts@example.com>' 'RCPT TO:<user@example.org>' 'RCPT TO:<hidden@example.org>' \
+        'DATA' 'From: "Alert System" <alerts@example.com>' 'To: user@example.org' 'Subject: by connector' '' 'CONNECTOR MARKER' '.')
+    check "connector: a connector sender is accepted without allowed_senders" '250 2\.0\.0 Ok: queued' "$out"
+    smtp_dialogue local 25 'MAIL FROM:<erp@supplier.example>' 'RCPT TO:<user@example.org>' \
+        'DATA' 'From: erp@supplier.example' 'To: user@example.org' 'Subject: foreign' '' 'FOREIGN MARKER' '.' >/dev/null
+    wait_connector 2
+    msgs=$(connector_messages)
+    check "connector: the message reaches the MX with its envelope sender" '^X-Mock-Mail-From: alerts@example\.com' "$msgs"
+    check "connector: with every envelope recipient" '^X-Mock-Rcpt-To: (user@example\.org hidden@example\.org|hidden@example\.org user@example\.org)\r?$' "$msgs"
+    check "connector: over TLS" '^X-Mock-TLS: TLSv1\.[23]' "$msgs"
+    absent "connector: never without TLS" '^X-Mock-TLS: none' "$msgs"
+    check "connector: From unchanged, display name included" '^From: "Alert System" <alerts@example\.com>' "$msgs"
+    check "connector: the body arrives" 'CONNECTOR MARKER' "$msgs"
+    check "connector: a foreign sender goes unchanged" '^X-Mock-Mail-From: erp@supplier\.example' "$msgs"
+    check "connector: the relay verified the MX certificate" 'postfix/connector/smtp\[[0-9]+\]: Verified TLS connection established to mocksmtp' \
+        "$(docker logs "$RELAY" 2>&1)"
+    sleep 2
+    check "connector: nothing went to Graph" '^0$' "$(sendmail_requests | wc -l)"
+
+    reset_requests
+    smtp_dialogue local 25 'MAIL FROM:<parts@example.com>' 'RCPT TO:<user@example.org>' \
+        'DATA' 'From: parts@example.com' 'To: user@example.org' 'Subject: graph' '' 'x' '.' >/dev/null
+    smtp_dialogue local 25 'MAIL FROM:<printers@example.com>' 'RCPT TO:<user@example.org>' \
+        'DATA' 'From: printers@example.com' 'To: user@example.org' 'Subject: graph' '' 'x' '.' >/dev/null
+    wait_sendmail 2
+    check "connector: a via sender in the same stack still goes to Graph" '/v1.0/users/relay@example.com/sendMail' "$(sendmail_requests)"
+    check "connector: an allowed sender still goes to Graph as itself" '/v1.0/users/printers@example.com/sendMail' "$(sendmail_requests)"
+    check "connector: neither reached the MX" '^2$' "$(connector_count)"
+
+    # the MX refuses a recipient: Postfix bounces, and the bounce becomes a failure notice
+    reset_requests
+    smtp_dialogue local 25 'MAIL FROM:<alerts@example.com>' 'RCPT TO:<reject-me@example.org>' \
+        'DATA' 'From: alerts@example.com' 'To: reject-me@example.org' 'Subject: refused' '' 'x' '.' >/dev/null
+    wait_sendmail 1
+    out=$(sendmail_requests | tail -1)
+    check "connector: a refused recipient becomes a failure notice via Graph" '/v1.0/users/noreply@example.com/sendMail' "$out"
+    check "connector: the notice names the refused recipient" 'Recipient: reject-me@example\.org' "$(printf '%s' "$out" | decoded_body)"
 
     cleanup
 }

@@ -7,4 +7,5 @@ config/trusted_networks
 config/tls/
 cloudflare.ini
 test/.tls-fixtures/
+test/.connector-fixtures/
 test/.relay.env

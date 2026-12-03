@@ -18,8 +18,8 @@ list, because it is replaced by that mailbox. See [step 3a](#3a-optional-give-a-
 
 **Per-address routes (optional):** an address listed in `config/sender_routes`
 is accepted from any client and, in graph mode, posted via another mailbox
-(one with Send As on that address) with its headers unchanged, or rewritten to
-another address first. See [step 3b](#3b-optional-route-a-sender-address-via-another-mailbox).
+(one with Send As on that address) with its headers unchanged, sent by SMTP
+through an Exchange inbound connector, or rewritten to another address first. See [step 3b](#3b-optional-route-a-sender-address-via-another-mailbox).
 
 ## Two outbound modes, one image
 
@@ -170,6 +170,7 @@ a shared mailbox kept out of the scope, or a foreign domain. Each line of
 ```
 reports@example.com    via relay@example.com
 parts@example.com      via relay@example.com
+alerts@example.com     connector
 erp@supplier.example   rewrite erp@example.com via relay@example.com
 ```
 
@@ -185,6 +186,10 @@ erp@supplier.example   rewrite erp@example.com via relay@example.com
     recipient saw the mailbox's primary address and no display name. Whether
     the setting just hadn't applied yet is unknown. Use a separate shared
     mailbox with Send As instead of an alias.
+- **`connector`**: sent by SMTP to the tenant's MX host through an Exchange
+  inbound connector, envelope and headers unchanged, with no mailbox and no
+  OAuth behind the sender. For addresses that should not be mailboxes. Works in
+  both outbound modes. Setup in step 3c.
 - **`rewrite <new-address>`**: the envelope sender and From become
   `<new-address>` and Sender is removed. Unlike step 3a, **the From display name
   is kept**. Reply-To is left alone. `<new-address>` must be in
@@ -200,12 +205,71 @@ erp@supplier.example   rewrite erp@example.com via relay@example.com
 - Addresses match whole and regardless of case. There are no domain wildcards.
 - The relay refuses to start on a bad line, an address listed twice, a rewrite
   to itself or to an address that is rewritten itself, a rewrite target that is
-  neither allowed nor routed, or two different `via` for the same address.
+  neither allowed nor routed, two different `via` for the same address, an
+  address sent both by `connector` and `via`, or `connector` lines without
+  `CONNECTOR_HOST`.
 - In smtp mode, `via` changes nothing: all mail authenticates as
-  `RELAY_MAILBOX`, which needs SendAs on each address (step 2b). Rewrites still apply.
+  `RELAY_MAILBOX`, which needs SendAs on each address (step 2b). Rewrites and
+  `connector` still apply.
 
 A rewritten message appears in the log twice, as in step 3a, with
 `relay=address-rewrite`.
+
+### 3c. Optional: send through an Exchange inbound connector
+
+For `connector` lines in `config/sender_routes`. The relay sends these senders'
+mail by SMTP on port 25 to the tenant's MX host. Exchange accepts it through an
+inbound connector of type OnPremises, as it would from an on-premises mail
+server. In `.env`:
+
+```bash
+CONNECTOR_HOST=example-com.mail.protection.outlook.com   # the tenant's MX host
+#CONNECTOR_PORT=25
+#CONNECTOR_CLIENT_CERT=no    # yes: show the relay's certificate, for a certificate connector
+```
+
+- **TLS is required and verified:** the MX host must offer STARTTLS with a
+  certificate for `CONNECTOR_HOST`, signed by a public CA. Otherwise the mail
+  stays in the queue. No SASL is used, in either outbound mode.
+- **The relay needs outbound port 25** to the internet. Many networks and cloud
+  providers block it.
+- **Exchange identifies the relay** in one of two ways:
+  - **By IP**, for a fixed public egress IP. That needs nothing in the relay.
+    Microsoft relays to outside recipients only for senders in an accepted
+    domain of the tenant.
+  - **By certificate**, with `CONNECTOR_CLIENT_CERT=yes`. The relay then shows
+    the certificate it serves itself (`config/tls` or Let's Encrypt, step 4). Its
+    name must be in an accepted domain. A sender whose domain is not accepted,
+    such as a supplier's address, can only be relayed this way.
+    [Microsoft says](https://learn.microsoft.com/en-us/purview/exchange-online-uses-tls-to-secure-email-connections)
+    the certificate needs no clientAuth EKU, which Let's Encrypt has left out
+    since 2026. Whether Exchange trusts the Let's Encrypt chain for this is
+    untested.
+
+In Exchange Online PowerShell, one of these. Microsoft may create a new
+OnPremises connector disabled, so that support has to enable it:
+
+```powershell
+# by IP
+New-InboundConnector -Name "postfix-relay" -ConnectorType OnPremises -SenderDomains * `
+    -SenderIPAddresses 203.0.113.10 -RestrictDomainsToIPAddresses $true -RequireTls $true
+# by certificate (the name in the relay's certificate, in an accepted domain)
+New-InboundConnector -Name "postfix-relay" -ConnectorType OnPremises -SenderDomains * `
+    -TlsSenderCertificateName relay.example.com -RestrictDomainsToCertificate $true -RequireTls $true
+```
+
+- **Exchange doesn't check the sender on this path:** a connector sender needs
+  no mailbox, and Exchange sends whatever From it gets. `config/allowed_senders`,
+  `config/sender_routes` and `config/trusted_networks` are the only check, so
+  keep them tight.
+- **Failures:** a recipient that Exchange refuses during the SMTP dialogue makes
+  Postfix bounce. In graph mode the bounce becomes a failure notice, as for any
+  other message ([Failure notices](#failure-notices)). A temporary failure stays
+  in the queue and is retried. Exchange's own later non-delivery reports go to
+  the envelope sender. For an address without a mailbox, nobody receives them.
+
+In the log, a connector message shows `relay=` with the MX host and
+`postfix/connector/smtp` lines, including `Verified TLS connection established`.
 
 ### 4. Point the printers at it
 
@@ -380,7 +444,7 @@ and the running relay is left as it was:
 | `config/trusted_networks` | Optional IPs/CIDRs that may relay without authentication (one per line) |
 | `config/client_accounts` | Optional `user password` lines for SASL accounts |
 | `config/client_senders` | Optional `client mailbox` lines giving a printer its own sender (step 3a) |
-| `config/sender_routes` | Optional per-address lines: post via another mailbox, or rewrite the sender (step 3b) |
+| `config/sender_routes` | Optional per-address lines: post via another mailbox, send through the Exchange connector, or rewrite the sender (steps 3b, 3c) |
 | `config/tls/cert.pem` + `key.pem` | Optional real TLS cert (self-signed otherwise, see step 4) |
 | `cloudflare.ini` | Optional Cloudflare token for the Let's Encrypt sidecar (step 4a), mounted only into the sidecar |
 | `postfix/main.cf.tmpl`, `postfix/master.cf` | The Postfix policy — rendered/copied at startup, linted with `postfix check` |
@@ -492,6 +556,10 @@ through the relay mailbox, and whether Microsoft accepts them is **not yet teste
   failed. A From naming a second mailbox **inside** the scope is **not yet tested**.
   Clients with a mapped mailbox (step 3a) are not affected, because their From is
   overwritten.
+- `connector` senders (step 3c) don't have that limit: Exchange checks neither
+  envelope nor From on an inbound connector. A client that may use a connector
+  sender can put any address in the From header, including other people's
+  addresses in the tenant. Allow those senders only from clients you trust.
 - The Cloudflare token can edit DNS for its whole zone. It's only in `cloudflare.ini`
   and the sidecar's volume, never in the relay. The relay does mount the volume
   read-only for the certificate, which also holds certbot's Let's Encrypt account key.

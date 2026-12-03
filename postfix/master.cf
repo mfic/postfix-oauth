@@ -37,3 +37,12 @@ sender-rewrite unix -    n       n       -       10      pipe
 # per-address rewrites (config/sender_routes): the same, keeping the From display name
 address-rewrite unix -   n       n       -       10      pipe
   user=nobody argv=/usr/local/bin/sender-rewrite.sh --keep-name ${nexthop} ${recipient}
+# connector senders (config/sender_routes): plain SMTP to the tenant's MX, which must
+# offer TLS with a certificate for its name. No SASL, also in smtp mode. config-tables.sh
+# adds a client certificate (CONNECTOR_CLIENT_CERT) or another CA file here.
+connector  unix  -       -       n       -       -       smtp
+  -o syslog_name=postfix/connector
+  -o smtp_sasl_auth_enable=no
+  -o smtp_tls_security_level=verify
+  -o smtp_tls_CAfile=/etc/ssl/certs/ca-certificates.crt
+  -o smtp_tls_loglevel=1

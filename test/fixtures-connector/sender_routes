@@ -1,0 +1,4 @@
+# Test fixture: two connector senders, one Graph route
+alerts@example.com connector
+erp@supplier.example connector
+parts@example.com via relay@example.com

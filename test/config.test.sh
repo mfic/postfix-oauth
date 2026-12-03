@@ -21,6 +21,7 @@ MODULE=/usr/local/bin/config-tables.sh
 POSTFIX=/etc/postfix
 CR=$'\r'
 cp "$POSTFIX/main.cf" /tmp/main.cf.orig
+cp "$POSTFIX/master.cf" /tmp/master.cf.orig
 DEFAULT_RESTRICTIONS=$(postconf -h smtpd_sender_restrictions)
 
 pass=0; fail=0
@@ -34,8 +35,10 @@ check() { # check <name> <expected> <actual>
 
 # A new, valid minimum: one allowed sender and nothing else, as on a fresh container.
 fresh() {
-    rm -rf /config /etc/sasldb2 "$POSTFIX"/allowed_senders* "$POSTFIX"/client_sender_* "$POSTFIX"/sender_route_* /etc/postfix-relay/sender_routes
+    rm -rf /config /etc/sasldb2 "$POSTFIX"/allowed_senders* "$POSTFIX"/client_sender_* "$POSTFIX"/sender_route_* /etc/postfix-relay/sender_routes "$POSTFIX"/sender_transport*
     cp /tmp/main.cf.orig "$POSTFIX/main.cf"
+    cp /tmp/master.cf.orig "$POSTFIX/master.cf"
+    unset CONNECTOR_HOST CONNECTOR_PORT CONNECTOR_CLIENT_CERT CONNECTOR_CA_FILE
     mkdir /config
     printf 'printers@example.com\n' > /config/allowed_senders
 }
@@ -390,7 +393,7 @@ refused "client_senders: no inline comments" "$BAD expected '<ip-or-cidr|account
 fresh; config allowed_senders "$MAPPED_ALLOWED"; config client_senders $'192.0.2.21 not-a-mailbox\n'; load
 refused "client_senders: not a mailbox" "$BAD 'not-a-mailbox' is not a mailbox address"
 fresh; config allowed_senders "$MAPPED_ALLOWED"; config client_senders $'192.0.2.21 not-listed@example.com\n'; load
-refused "client_senders: mailbox not in allowed_senders" "$BAD 'not-listed@example.com' (for '192.0.2.21') is neither in allowed_senders nor routed via a mailbox"
+refused "client_senders: mailbox not in allowed_senders" "$BAD 'not-listed@example.com' (for '192.0.2.21') is neither in allowed_senders nor routed"
 fresh; config allowed_senders "$MAPPED_ALLOWED"; config client_senders $'printer-typo lobby@example.com\n'; load
 refused "client_senders: account without client_accounts" "$BAD account 'printer-typo' is not in client_accounts"
 fresh; config allowed_senders "$MAPPED_ALLOWED"; config client_accounts $'printer-lobby pw\n'; config client_senders $'printer-typo lobby@example.com\n'; load
@@ -482,12 +485,12 @@ fresh; config sender_routes $'reports@example.com via relay@example.com\n'; load
 check "sender_routes: a restart forgets removed routes" "" "$(ls "$ROUTES" 2>/dev/null)"
 
 BAD="FATAL: /config/sender_routes:"
-FORMAT="expected '<address> via <mailbox>', '<address> rewrite <new-address>' or '<address> rewrite <new-address> via <mailbox>'"
+FORMAT="expected '<address> via <mailbox>', '<address> connector', '<address> rewrite <new-address>' or '<address> rewrite <new-address> via <mailbox>'"
 for line in 'reports@example.com' 'reports@example.com relay@example.com' 'reports@example.com via' \
     'reports@example.com via relay@example.com extra' 'reports@example.com via relay@example.com # note' \
     'reports@example.com rewrite' 'reports@example.com via relay@example.com rewrite printers@example.com' \
     'reports@example.com rewrite printers@example.com via' 'reports@example.com rewrite printers@example.com via relay@example.com extra' \
-    'reports@example.com VIA relay@example.com'; do
+    'reports@example.com VIA relay@example.com' 'reports@example.com connector relay@example.com' 'reports@example.com connector extra'; do
     fresh; config sender_routes "$line"$'\n'; load
     refused "sender_routes: bad line '$line'" "$BAD $FORMAT for 'reports@example.com'"
 done
@@ -504,14 +507,82 @@ refused "sender_routes: rewritten to itself" "$BAD 'erp@supplier.example' is rew
 fresh; config sender_routes $'a@supplier.example rewrite b@supplier.example via relay@example.com\nb@supplier.example rewrite printers@example.com\n'; load
 refused "sender_routes: rewritten to a rewritten address" "$BAD 'a@supplier.example' is rewritten to 'b@supplier.example', which is rewritten itself"
 fresh; config sender_routes $'erp@supplier.example rewrite erp@example.com\n'; load
-refused "sender_routes: rewrite target neither allowed nor routed" "$BAD 'erp@example.com' (for 'erp@supplier.example') is neither in allowed_senders nor routed via a mailbox"
+refused "sender_routes: rewrite target neither allowed nor routed" "$BAD 'erp@example.com' (for 'erp@supplier.example') is neither in allowed_senders nor routed"
 fresh; config sender_routes $'erp@example.com via relay@example.com\nerp@supplier.example rewrite erp@example.com via other@example.com\n'; load
 refused "sender_routes: two routes for one address" "$BAD 'erp@example.com' is routed via both 'relay@example.com' and 'other@example.com'"
 fresh; config client_senders $'192.0.2.21 erp@supplier.example\n'; config sender_routes $'erp@supplier.example rewrite printers@example.com\n'; load
-refused "sender_routes: a rewritten address is no client mailbox" "FATAL: /config/client_senders: 'erp@supplier.example' (for '192.0.2.21') is neither in allowed_senders nor routed via a mailbox"
+refused "sender_routes: a rewritten address is no client mailbox" "FATAL: /config/client_senders: 'erp@supplier.example' (for '192.0.2.21') is neither in allowed_senders nor routed"
 fresh; config sender_routes $'reports@example.com via relay@example.com\nbad line\n'; load
 refused "sender_routes: a bad line leaves no routes file behind" "$BAD $FORMAT for 'bad'"
 check "sender_routes: no routes file after a FATAL" "" "$(ls "$ROUTES" 2>/dev/null)"
+
+# ------------------------------------------------------------------ connector
+CONNECTOR_ROUTES=$'Reports@example.com connector\nalerts@example.com\tconnector\nerp@supplier.example connector\nparts@example.com via relay@example.com\n'
+transport_map() { postconf -nh sender_dependent_default_transport_maps 2>/dev/null; }
+connector_param() { postconf -Ph "connector/unix/$1" 2>/dev/null; } # connector_param <name>
+
+fresh; config sender_routes "$CONNECTOR_ROUTES"; export CONNECTOR_HOST=MX.Example.com; load
+accepted "connector"
+check "connector: sender table, lowercased and sorted" \
+    $'alerts@example.com connector:[mx.example.com]:25\nerp@supplier.example connector:[mx.example.com]:25\nreports@example.com connector:[mx.example.com]:25' \
+    "$(cat "$POSTFIX/sender_transport")"
+check "connector: postmap finds a sender, whatever its case" "connector:[mx.example.com]:25" \
+    "$(postmap -q REPORTS@example.com hash:$POSTFIX/sender_transport)"
+check "connector: a bounce (null sender) keeps the default transport" "" \
+    "$(postmap -q '<>' hash:$POSTFIX/sender_transport)"
+check "connector: a via address is no connector sender" "" "$(postmap -q parts@example.com hash:$POSTFIX/sender_transport)"
+check "connector: the sender-dependent map is set" "hash:$POSTFIX/sender_transport" "$(transport_map)"
+check "connector: connector senders are accepted at MAIL FROM" "OK" "$(postmap -q alerts@example.com hash:$POSTFIX/sender_route_accept)"
+check "connector: graph-send gets no route for them" "parts@example.com relay@example.com" "$(cat "$ROUTES")"
+check "connector: no client certificate by default" "" "$(connector_param smtp_tls_cert_file)"
+check "connector: the system CA bundle by default" "/etc/ssl/certs/ca-certificates.crt" "$(connector_param smtp_tls_CAfile)"
+check "connector: TLS with a verified certificate" "verify" "$(connector_param smtp_tls_security_level)"
+check "connector: no SASL" "no" "$(connector_param smtp_sasl_auth_enable)"
+logged "connector: logged" "Connector: 3 sender(s) go by SMTP to [mx.example.com]:25."
+
+fresh; config sender_routes "$CONNECTOR_ROUTES"
+export CONNECTOR_HOST=mx.example.com CONNECTOR_PORT=2525 CONNECTOR_CLIENT_CERT=yes CONNECTOR_CA_FILE=/etc/ssl/certs/ca-certificates.crt
+load
+accepted "connector with every setting"
+check "connector: another port" "connector:[mx.example.com]:2525" "$(postmap -q alerts@example.com hash:$POSTFIX/sender_transport)"
+check "connector: the relay's certificate as client certificate" "/etc/postfix/cert.pem /etc/postfix/key.pem" \
+    "$(connector_param smtp_tls_cert_file) $(connector_param smtp_tls_key_file)"
+check "connector: another CA file" "/etc/ssl/certs/ca-certificates.crt" "$(connector_param smtp_tls_CAfile)"
+
+fresh; config sender_routes $'parts@example.com via relay@example.com\n'; export CONNECTOR_HOST=mx.example.com; load
+accepted "connector host without connector senders"
+check "connector host without connector senders: no map" "" "$(transport_map)"
+check "connector host without connector senders: no table" "" "$(ls "$POSTFIX"/sender_transport* 2>/dev/null)"
+
+fresh; config sender_routes $'erp@example.com connector\nerp@supplier.example rewrite erp@example.com\n'; export CONNECTOR_HOST=mx.example.com; load
+accepted "connector: a rewrite to a connector sender"
+check "connector: the rewrite target goes by the connector" "connector:[mx.example.com]:25" \
+    "$(postmap -q erp@example.com hash:$POSTFIX/sender_transport)"
+fresh; config client_senders $'192.0.2.21 alerts@example.com\n'; config sender_routes $'alerts@example.com connector\n'
+export CONNECTOR_HOST=mx.example.com; load
+accepted "connector: a client mapped to a connector sender"
+
+fresh; config sender_routes $'alerts@example.com connector\n'; load
+refused "connector: no CONNECTOR_HOST" "$BAD connector routes need CONNECTOR_HOST, the tenant's MX host"
+check "connector: no map after a FATAL" "" "$(transport_map)"
+fresh; config sender_routes $'alerts@example.com connector\n'; export CONNECTOR_HOST=smtp://mx.example.com; load
+refused "connector: a host that is no host name" "FATAL: CONNECTOR_HOST must be a host name, not 'smtp://mx.example.com'"
+for port in abc 0 70000 ''; do
+    fresh; config sender_routes $'alerts@example.com connector\n'; export CONNECTOR_HOST=mx.example.com CONNECTOR_PORT=$port; load
+    if [ -z "$port" ]; then
+        accepted "connector: an empty port means 25"
+    else
+        refused "connector: port '$port'" "FATAL: CONNECTOR_PORT must be a port number, not '$port'"
+    fi
+done
+fresh; config sender_routes $'alerts@example.com connector\n'; export CONNECTOR_HOST=mx.example.com CONNECTOR_CLIENT_CERT=maybe; load
+refused "connector: an unknown client certificate setting" "FATAL: CONNECTOR_CLIENT_CERT must be yes or no, not 'maybe'"
+fresh; config sender_routes $'alerts@example.com connector\n'; export CONNECTOR_HOST=mx.example.com CONNECTOR_CA_FILE=/nowhere.pem; load
+refused "connector: a missing CA file" "FATAL: CONNECTOR_CA_FILE '/nowhere.pem' does not exist"
+fresh; config sender_routes $'erp@example.com connector\nerp@supplier.example rewrite erp@example.com via relay@example.com\n'
+export CONNECTOR_HOST=mx.example.com; load
+refused "connector: connector and via for one address" "$BAD 'erp@example.com' is sent both by the connector and via 'relay@example.com'"
+fresh
 
 # ------------------------------------------------------------- the interface
 fresh; mkdir /tmp/elsewhere; printf 'one@example.com\n' > /tmp/elsewhere/allowed_senders; load /tmp/elsewhere

@@ -129,7 +129,7 @@ load_client_senders() { # load_client_senders <config-dir>
         is_mailbox "$mailbox" || fatal "$file: '$mailbox' is not a mailbox address"
         mailbox=${mailbox,,}
         is_sendable "$mailbox" \
-            || fatal "$file: '$mailbox' (for '$client') is neither in allowed_senders nor routed via a mailbox"
+            || fatal "$file: '$mailbox' (for '$client') is neither in allowed_senders nor routed"
 
         if looks_like_ip "$client"; then
             printf '%s FILTER sender-rewrite:%s\n' "$client" "$mailbox" >> /etc/postfix/client_sender_filter.cidr
@@ -156,20 +156,23 @@ check_sasl_access hash:/etc/postfix/client_sender_accept_accounts, "
     echo "Loaded ${#mappings[@]} client sender mapping(s)." >&2
 }
 
-# Lines of "<address> via <mailbox>", "<address> rewrite <new-address>" or
-# "<address> rewrite <new-address> via <mailbox>". Each address is accepted at
-# MAIL FROM, from any client, without a line in allowed_senders.
-#   via      graph mode posts the message to <mailbox>/sendMail (sender routes
-#            file for graph-send.sh); envelope and headers stay as they are
-#   rewrite  envelope sender and From become <new-address>, the display name
-#            kept; with via, <new-address> is then posted via <mailbox>
+# Lines of "<address> via <mailbox>", "<address> connector",
+# "<address> rewrite <new-address>" or "<address> rewrite <new-address> via
+# <mailbox>". Each address is accepted at MAIL FROM, from any client, without a
+# line in allowed_senders.
+#   via        graph mode posts the message to <mailbox>/sendMail (sender routes
+#              file for graph-send.sh); envelope and headers stay as they are
+#   connector  sent by SMTP to CONNECTOR_HOST, an Exchange inbound connector,
+#              envelope and headers as they are, in either outbound mode
+#   rewrite    envelope sender and From become <new-address>, the display name
+#              kept; with via, <new-address> is then posted via <mailbox>
 # A bad entry is fatal, as in client_senders. Runs before load_client_senders,
 # whose mailboxes may be routed addresses.
 load_sender_routes() { # load_sender_routes <config-dir>
     local file=$1/sender_routes line address w1 v1 w2 v2 extra mailbox
-    local -A rewrite=() via=() route=()
+    local -A rewrite=() via=() route=() connector=()
     local -a order=()
-    rm -f "$ROUTES_FILE"
+    rm -f "$ROUTES_FILE" "$CONNECTOR_TABLE" "$CONNECTOR_TABLE.db"
     read_entries "$file"
     [ "${#ENTRIES[@]}" -gt 0 ] || return 0
     local -a lines=("${ENTRIES[@]}")
@@ -177,15 +180,17 @@ load_sender_routes() { # load_sender_routes <config-dir>
         read -r address w1 v1 w2 v2 extra <<< "${line//$'\r'/}"
         if [ "$w1" = via ] && [ -n "$v1" ] && [ -z "$w2" ]; then
             via[${address,,}]=${v1,,}
+        elif [ "$w1" = connector ] && [ -z "$v1" ]; then
+            connector[${address,,}]=1
         elif [ "$w1" = rewrite ] && [ -n "$v1" ] && [ -z "$w2" ]; then
             rewrite[${address,,}]=${v1,,}
         elif [ "$w1" = rewrite ] && [ -n "$v1" ] && [ "$w2" = via ] && [ -n "$v2" ] && [ -z "$extra" ]; then
             rewrite[${address,,}]=${v1,,}
             via[${address,,}]=${v2,,}
         else
-            fatal "$file: expected '<address> via <mailbox>', '<address> rewrite <new-address>' or '<address> rewrite <new-address> via <mailbox>' for '$address'"
+            fatal "$file: expected '<address> via <mailbox>', '<address> connector', '<address> rewrite <new-address>' or '<address> rewrite <new-address> via <mailbox>' for '$address'"
         fi
-        for mailbox in "$address" "$v1" ${v2:+"$v2"}; do
+        for mailbox in "$address" ${v1:+"$v1"} ${v2:+"$v2"}; do
             is_mailbox "$mailbox" || fatal "$file: '$mailbox' is not a mail address"
         done
         address=${address,,}
@@ -203,6 +208,8 @@ load_sender_routes() { # load_sender_routes <config-dir>
         [ "${route[$mailbox]-${via[$address]}}" = "${via[$address]}" ] \
             || fatal "$file: '$mailbox' is routed via both '${route[$mailbox]}' and '${via[$address]}'"
         route[$mailbox]=${via[$address]}
+        [ -z "${connector[$mailbox]+x}" ] \
+            || fatal "$file: '$mailbox' is sent both by the connector and via '${via[$address]}'"
     done
     for address in "${order[@]}"; do
         [ -n "${rewrite[$address]+x}" ] || continue
@@ -210,9 +217,11 @@ load_sender_routes() { # load_sender_routes <config-dir>
         [ "$mailbox" != "$address" ] || fatal "$file: '$address' is rewritten to itself"
         [ -z "${rewrite[$mailbox]+x}" ] \
             || fatal "$file: '$address' is rewritten to '$mailbox', which is rewritten itself"
-        [ -n "${route[$mailbox]+x}" ] || grep -qxF -- "$mailbox OK" /etc/postfix/allowed_senders \
-            || fatal "$file: '$mailbox' (for '$address') is neither in allowed_senders nor routed via a mailbox"
+        [ -n "${route[$mailbox]+x}" ] || [ -n "${connector[$mailbox]+x}" ] \
+            || grep -qxF -- "$mailbox OK" /etc/postfix/allowed_senders \
+            || fatal "$file: '$mailbox' (for '$address') is neither in allowed_senders nor routed"
     done
+    [ "${#connector[@]}" -eq 0 ] || load_connector "$file" "${!connector[@]}"
 
     : > /etc/postfix/sender_route_filter
     : > /etc/postfix/sender_route_accept
@@ -236,10 +245,47 @@ load_sender_routes() { # load_sender_routes <config-dir>
     echo "Loaded ${#lines[@]} sender route(s)." >&2
 }
 
-# is_sendable <address>: in allowed_senders, or routed via a mailbox
+# load_connector <file> <address>...: these senders' mail goes by SMTP to the
+# Exchange inbound connector at CONNECTOR_HOST, which must take TLS and show a
+# certificate for its name. CONNECTOR_CLIENT_CERT=yes presents the relay's own
+# certificate, for a connector that identifies the relay by it.
+# CONNECTOR_CA_FILE replaces the CA bundle, for tests.
+load_connector() {
+    local file=$1 host=${CONNECTOR_HOST:-} port=${CONNECTOR_PORT:-25} address
+    shift
+    [ -n "$host" ] || fatal "$file: connector routes need CONNECTOR_HOST, the tenant's MX host"
+    [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
+        || fatal "CONNECTOR_HOST must be a host name, not '$host'"
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] \
+        || fatal "CONNECTOR_PORT must be a port number, not '$port'"
+    case "${CONNECTOR_CLIENT_CERT:-no}" in
+        yes)
+            postconf -P "connector/unix/smtp_tls_cert_file=/etc/postfix/cert.pem" \
+                "connector/unix/smtp_tls_key_file=/etc/postfix/key.pem" ;;
+        no) ;;
+        *) fatal "CONNECTOR_CLIENT_CERT must be yes or no, not '$CONNECTOR_CLIENT_CERT'" ;;
+    esac
+    if [ -n "${CONNECTOR_CA_FILE:-}" ]; then
+        [ -f "$CONNECTOR_CA_FILE" ] || fatal "CONNECTOR_CA_FILE '$CONNECTOR_CA_FILE' does not exist"
+        postconf -P "connector/unix/smtp_tls_CAfile=$CONNECTOR_CA_FILE"
+    fi
+    for address; do
+        printf '%s connector:[%s]:%s\n' "$address" "${host,,}" "$port"
+    done | sort > "$CONNECTOR_TABLE"
+    postmap "hash:$CONNECTOR_TABLE"
+    # a null sender (a bounce) is no key here, so bounces keep the default transport
+    postconf -e "sender_dependent_default_transport_maps = hash:$CONNECTOR_TABLE"
+    echo "Connector: $# sender(s) go by SMTP to [${host,,}]:$port." >&2
+}
+
+# is_sendable <address>: in allowed_senders, or routed via a mailbox or the connector
 is_sendable() {
-    grep -qxF -- "$1 OK" /etc/postfix/allowed_senders \
-        || { [ -f "$ROUTES_FILE" ] && awk -v a="$1" '$1 == a { found = 1 } END { exit !found }' "$ROUTES_FILE"; }
+    local table
+    grep -qxF -- "$1 OK" /etc/postfix/allowed_senders && return 0
+    for table in "$ROUTES_FILE" "$CONNECTOR_TABLE"; do
+        [ -f "$table" ] && awk -v a="$1" '$1 == a { found = 1 } END { exit !found }' "$table" && return 0
+    done
+    return 1
 }
 
 # The sender policy for both mapping files. Without entries in either, the
@@ -260,6 +306,8 @@ check_sender_access hash:/etc/postfix/allowed_senders, reject"
 
 # where graph-send.sh finds the routes: "<envelope-sender> <mailbox>" per line
 ROUTES_FILE=/etc/postfix-relay/sender_routes
+# sender -> connector transport, for sender_dependent_default_transport_maps
+CONNECTOR_TABLE=/etc/postfix/sender_transport
 CLIENT_FILTERS="" CLIENT_ACCEPTS="" ROUTE_FILTER="" ROUTE_ACCEPT=""
 TRANSPORTS=()
 

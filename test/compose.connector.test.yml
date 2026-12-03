@@ -1,0 +1,20 @@
+# Added on top of compose.graph.test.yml: a mock SMTP server standing in for the
+# tenant's MX behind an inbound connector. test/smoke.sh writes its certificate to
+# test/.connector-fixtures, which the relay trusts as CONNECTOR_CA_FILE.
+services:
+  relay:
+    environment:
+      CONNECTOR_HOST: mocksmtp
+      CONNECTOR_CA_FILE: /connector-ca/cert.pem
+    volumes:
+      - ./.connector-fixtures:/connector-ca:ro
+    depends_on:
+      - mocksmtp
+
+  mocksmtp:
+    image: python:3-alpine
+    container_name: postfix-oauth-test-mocksmtp
+    volumes:
+      - ./mock-smtp.py:/mock-smtp.py:ro
+      - ./.connector-fixtures:/certs:ro
+    command: ["sh", "-c", "mkdir -p /state && exec python3 /mock-smtp.py 25 /certs /state"]
