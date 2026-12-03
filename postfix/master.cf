@@ -40,8 +40,11 @@ address-rewrite unix -   n       n       -       10      pipe
 # connector senders (config/sender_routes): plain SMTP to the tenant's MX, which must
 # offer TLS with a certificate for its name. No SASL, also in smtp mode. config-tables.sh
 # adds a client certificate (CONNECTOR_CLIENT_CERT) or another CA file here.
+# IPv4 first: a host without IPv6 routing would log "Network is unreachable" for
+# the MX's IPv6 address before every delivery.
 connector  unix  -       -       n       -       -       smtp
   -o syslog_name=postfix/connector
+  -o smtp_address_preference=ipv4
   -o smtp_sasl_auth_enable=no
   -o smtp_tls_security_level=verify
   -o smtp_tls_CAfile=/etc/ssl/certs/ca-certificates.crt

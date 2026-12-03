@@ -538,6 +538,7 @@ check "connector: no client certificate by default" "" "$(connector_param smtp_t
 check "connector: the system CA bundle by default" "/etc/ssl/certs/ca-certificates.crt" "$(connector_param smtp_tls_CAfile)"
 check "connector: TLS with a verified certificate" "verify" "$(connector_param smtp_tls_security_level)"
 check "connector: no SASL" "no" "$(connector_param smtp_sasl_auth_enable)"
+check "connector: IPv4 first" "ipv4" "$(connector_param smtp_address_preference)"
 logged "connector: logged" "Connector: 3 sender(s) go by SMTP to [mx.example.com]:25."
 
 fresh; config sender_routes "$CONNECTOR_ROUTES"
