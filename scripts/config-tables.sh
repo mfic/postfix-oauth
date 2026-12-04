@@ -146,6 +146,10 @@ load_blocked_recipients() { # load_blocked_recipients <config-dir>
             discard) printf '%s DISCARD blocked by the relay (config/blocked_recipients)\n' "$key"; discards+=1 ;;
             *) fatal "$file: unknown action '$action' for '$key', expected reject, hold or discard" ;;
         esac >> "$table"
+        # a typo here silently swallows a whole domain's mail
+        if [[ "$key" != *@* && "${action,,}" =~ ^(hold|discard)$ ]]; then
+            echo "WARNING: $file: '$key ${action,,}' applies to every address at $key and its subdomains, without an error to the sender." >&2
+        fi
     done
     postmap "hash:$table"
     [ "${#seen[@]}" -eq 0 ] \

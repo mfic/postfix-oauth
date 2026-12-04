@@ -144,6 +144,7 @@ Changes need `docker compose up -d`.
 | `POSTFIX_HOSTNAME` | `mailrelay.local` | The name the relay announces in HELO and in its self-signed certificate |
 | `TLS_MIN_VERSION` | `TLSv1.2` | Oldest TLS version printers may use: `TLSv1`, `TLSv1.1`, `TLSv1.2` or `TLSv1.3` (step 4) |
 | `MESSAGE_SIZE_LIMIT` | `50M` | Largest message the relay accepts, in bytes or with K or M, 1M to 150M ([Large scans](#large-scans)) |
+| `HOLD_MAX_AGE` | `14d` | Held mail ([step 3d](#3d-optional-block-a-recipient)) older than this is deleted: like `14d`, `12h` or `30m`; `0` or `off` keeps it |
 | `FAILURE_NOTICE_MAILBOX`, `FAILURE_NOTICE_SENDER` | — | graph mode: who receives failure notices, and the mailbox they are sent as. Both or neither ([Failure notices](#failure-notices)) |
 | `FAILURE_NOTICE_ATTACH_MESSAGE` | `no` | graph mode: `yes` attaches the failed message to the notice |
 | `CONNECTOR_HOST` | — | The tenant's MX host, required for `connector` lines in `config/sender_routes` (step 3c) |
@@ -327,20 +328,56 @@ old-supplier.example         # reject, the default
   device or application can't cope with an error, for example a batch job that
   stops or retries forever.
 
-Changes apply with `docker compose restart`. Held messages stay across restarts,
-in the queue volume. To see, release or delete them:
+Changes apply with `docker compose restart`. **Removing a line doesn't release
+what it already held:** held messages stay until you release or delete them, or
+until they expire (below), also across restarts.
+
+To list held messages with their recipients, then read, release or delete one:
 
 ```bash
 docker compose exec postfix postqueue -p             # held messages are marked with !
+docker compose exec postfix sh -c "postqueue -j | jq -r 'select(.queue_name == \"hold\")
+    | \"\(.queue_id) \(.sender) \([.recipients[].address] | join(\",\"))\"'"
 docker compose exec postfix postcat -q <queue-id>    # read one
-docker compose exec postfix postsuper -H <queue-id>  # release it: sends it now
+docker compose exec postfix postsuper -H <queue-id>  # release it
+docker compose exec postfix postqueue -i <queue-id>  # and send it now, not at the next queue run
 docker compose exec postfix postsuper -d <queue-id>  # delete it
 ```
 
-A released message is not checked again, so it goes out even though its
-recipient is still listed. In the log, a blocked recipient shows `reject: RCPT`,
-`hold: RCPT` or `discard: RCPT` with `blocked by the relay
-(config/blocked_recipients)`.
+- **Release with `-H`, one ID at a time.** Mail held longer than Postfix's
+  queue lifetime (5 days) still gets one delivery attempt. Only if that attempt
+  fails temporarily, for example with a Graph `429` or `503`, does the message go
+  back to its sender instead of being retried. Postfix's manual suggests
+  `postsuper -r` for long-held mail, but **don't use `-r` here**: in a test it
+  dropped the sender rewrite of a client sender mapping (step 3a), so the
+  message went to Graph under the printer's original sender. `rewrite` routes
+  (step 3b) rely on the same mechanism.
+- **Never release `ALL`.** `postsuper -H ALL` or `-r ALL` sends the whole backlog
+  at once, including whatever a wrong entry collected.
+- A released message is not checked against the list again, so it goes out even
+  though its recipient is still listed.
+
+**Held mail expires after `HOLD_MAX_AGE`** in `.env`: 14 days by default, written
+like `14d`, `12h` or `30m`. `0` or `off` keeps held mail until someone acts. The
+relay checks hourly, or twice per `HOLD_MAX_AGE` when that is shorter, deletes
+anything older without telling the sender, and logs each one:
+
+```
+hold-expiry: deleted 4B2C61A0F3 from=<app@example.org> to=<orders@example.net> age=15d (HOLD_MAX_AGE=14d)
+```
+
+It also logs what is still held, at start and on every check, so a wrong entry
+shows within the hour:
+
+```
+hold queue: 3 message(s), oldest 2d, by recipient: orders@example.net=3
+```
+
+The relay warns at start about a whole domain with `hold` or `discard`, where
+a typo swallows the most mail without anyone noticing. In the log, a blocked
+recipient shows `reject: RCPT`, `hold: RCPT` or `discard: RCPT` with `blocked by
+the relay (config/blocked_recipients)`. A `hold` is logged before the message
+has a queue ID, so find the ID with `postqueue -p`.
 
 ### 4. Point the printers at it
 
@@ -530,6 +567,7 @@ and the running relay is left as it was:
 | `scripts/letsencrypt-renew.sh` | Runs in the certbot sidecar: obtains and renews the Let's Encrypt certificate. `.dockerignore` keeps it out of the relay image |
 | `scripts/sender-rewrite.sh` | Pipe transport for mapped clients and rewritten addresses: overwrites the sender, then re-injects the message |
 | `scripts/fetch-token.sh` | One-shot Entra ID token fetch; hands the token to the mode adapter (used at startup and by the refresher loop) |
+| `scripts/hold-expiry.sh` | Background loop: deletes held mail older than `HOLD_MAX_AGE` and logs what is still held (step 3d) |
 | `scripts/token-refresher.sh` | Background loop: calls `fetch-token.sh`, sleeps until well before expiry, repeats |
 
 Everything is rendered at container start. Changes in `config/` are applied by

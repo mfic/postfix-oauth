@@ -255,6 +255,8 @@ bad_config_suite() {
     check "boot refuses an unknown TLS version" 'FATAL: TLS_MIN_VERSION must be' "$out"
     out=$(FIXTURES=./fixtures run_entrypoint MESSAGE_SIZE_LIMIT=30)
     check "boot refuses a message size under 1M" "FATAL: MESSAGE_SIZE_LIMIT '30' is 30 bytes, outside 1M to 150M" "$out"
+    out=$(FIXTURES=./fixtures run_entrypoint HOLD_MAX_AGE=2weeks)
+    check "boot refuses an unreadable HOLD_MAX_AGE" "FATAL: HOLD_MAX_AGE must be a number with m, h or d" "$out"
     $ENTRYPOINT_COMPOSE down -v --remove-orphans >/dev/null 2>&1
 }
 
@@ -345,6 +347,22 @@ section_graph() {
     wait_sendmail 1
     check "a released message goes out" 'HELD MARKER 7781' "$(sendmail_requests | tail -1 | decoded_body)"
     check "the discarded message never goes out" '^1$' "$(sendmail_requests | wc -l)"
+
+    # hold-expiry: a held message past HOLD_MAX_AGE is deleted and logged
+    check "hold-expiry runs at boot" 'hold-expiry: held mail older than 14d is deleted, checked every 1h' "$(docker logs "$RELAY" 2>&1)"
+    smtp_dialogue local 25 'MAIL FROM:<printers@example.com>' 'RCPT TO:<held@example.net>' \
+        'DATA' 'From: printers@example.com' 'To: held@example.net' 'Subject: expires' '' 'x' '.' >/dev/null
+    for _ in $(seq 1 20); do
+        out=$(docker exec "$RELAY" postqueue -j)
+        case "$out" in *'"queue_name": "hold"'*) break ;; esac
+        sleep 1
+    done
+    out=$(docker exec "$RELAY" hold-expiry.sh run)
+    check "hold-expiry summarises the hold queue" 'hold queue: 1 message\(s\), oldest 0m, by recipient: held@example\.net=1' "$out"
+    out=$(docker exec -e HOLD_EXPIRY_NOW=$(( $(date +%s) + 15 * 86400 )) "$RELAY" hold-expiry.sh run)
+    check "hold-expiry deletes held mail older than HOLD_MAX_AGE" \
+        '^hold-expiry: deleted [0-9A-Za-z]+ from=<printers@example\.com> to=<held@example\.net> age=15d \(HOLD_MAX_AGE=14d\)$' "$out"
+    absent "the expired message is gone" '"queue_name": "hold"' "$(docker exec "$RELAY" postqueue -j; echo checked)"
 
     # a failure notice has no mailbox to go out from: logged, never posted to Graph
     reset_requests

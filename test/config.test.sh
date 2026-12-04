@@ -633,6 +633,67 @@ fresh; config blocked_recipients $'orders@example.net\nORDERS@example.net hold\n
 refused "blocked_recipients: listed twice" "FATAL: /config/blocked_recipients: 'orders@example.net' is listed twice"
 fresh
 
+fresh; config blocked_recipients $'example.net hold\nexample.com discard\nexample.org\nheld@example.org hold\n'; load
+logged "blocked_recipients: a whole domain on hold is warned about" \
+    "WARNING: /config/blocked_recipients: 'example.net hold' applies to every address at example.net and its subdomains, without an error to the sender."
+logged "blocked_recipients: a whole domain discarded is warned about" \
+    "WARNING: /config/blocked_recipients: 'example.com discard' applies to every address at example.com and its subdomains, without an error to the sender."
+not_logged "blocked_recipients: no warning for a rejected domain or a held address" "WARNING: .*'(example\.org|held@example\.org)"
+fresh
+
+# ------------------------------------------------------------- hold-expiry.sh
+HOLD=/usr/local/bin/hold-expiry.sh
+for pair in '=1209600' '14d=1209600' '12h=43200' '10m=600' '0=0' 'off=0' '007d=604800'; do
+    value=${pair%%=*} expected=${pair#*=}
+    check "hold-expiry: max-age '$value' is $expected seconds" "$expected" "$("$HOLD" max-age "$value" 2>&1)"
+done
+for value in 14 14D 1w 0d 0m -1d 14.5d 'd' '14 d' 1234567d; do
+    RC=0; ERR=$("$HOLD" max-age "$value" 2>&1) || RC=$?
+    refused "hold-expiry: max-age refuses '$value'" \
+        "FATAL: HOLD_MAX_AGE must be a number with m, h or d (like 14d), or 0 or off, not '$value'."
+done
+
+# run, against a stub queue: three held messages and one deferred, "now" fixed
+NOW=2000000000 DAY=86400
+cat > /tmp/postqueue <<EOF
+#!/bin/sh
+cat <<'JSON'
+{"queue_name": "hold", "queue_id": "OLD1", "arrival_time": $((NOW - 15*DAY)), "sender": "app@example.org", "recipients": [{"address": "orders@example.net"}]}
+{"queue_name": "hold", "queue_id": "NEW1", "arrival_time": $((NOW - 2*DAY)), "sender": "app@example.org", "recipients": [{"address": "orders@example.net"}]}
+{"queue_name": "hold", "queue_id": "NEW2", "arrival_time": $((NOW - 3*3600)), "sender": "", "recipients": [{"address": "orders@example.net"}, {"address": "b@example.net"}]}
+{"queue_name": "deferred", "queue_id": "DEF1", "arrival_time": $((NOW - 30*DAY)), "sender": "app@example.org", "recipients": [{"address": "c@example.net"}]}
+JSON
+EOF
+printf '#!/bin/sh\necho "$*" >> /tmp/postsuper.args\n' > /tmp/postsuper
+chmod +x /tmp/postqueue /tmp/postsuper
+expire() { # expire [HOLD_MAX_AGE]: one run, leaves OUT and the postsuper calls
+    rm -f /tmp/postsuper.args
+    OUT=$(POSTQUEUE=/tmp/postqueue POSTSUPER=/tmp/postsuper HOLD_EXPIRY_NOW=$NOW HOLD_MAX_AGE="${1-}" "$HOLD" run 2>&1)
+    SUPER=$(cat /tmp/postsuper.args 2>/dev/null)
+}
+expire
+check "hold-expiry: deletes only held mail older than 14d by default" "-d OLD1 hold" "$SUPER"
+check "hold-expiry: logs the deletion, then what is still held" \
+    "hold-expiry: deleted OLD1 from=<app@example.org> to=<orders@example.net> age=15d (HOLD_MAX_AGE=14d)
+hold queue: 2 message(s), oldest 2d, by recipient: b@example.net=1 orders@example.net=2" "$OUT"
+expire 1d
+check "hold-expiry: a shorter HOLD_MAX_AGE deletes more" "-d OLD1 hold
+-d NEW1 hold" "$SUPER"
+check "hold-expiry: the summary counts each recipient" \
+    "hold queue: 1 message(s), oldest 3h, by recipient: b@example.net=1 orders@example.net=1" "$(printf '%s\n' "$OUT" | tail -1)"
+expire 2h
+check "hold-expiry: a null sender is deleted as <>" \
+    "hold-expiry: deleted NEW2 from=<> to=<orders@example.net>,<b@example.net> age=3h (HOLD_MAX_AGE=2h)" \
+    "$(printf '%s\n' "$OUT" | grep NEW2)"
+check "hold-expiry: nothing left, no summary" "" "$(printf '%s\n' "$OUT" | grep 'hold queue')"
+expire off
+check "hold-expiry: off deletes nothing" "" "$SUPER"
+check "hold-expiry: off still summarises" "hold queue: 3 message(s), oldest 15d, by recipient: b@example.net=1 orders@example.net=3" "$OUT"
+printf '#!/bin/sh\n' > /tmp/postqueue
+expire
+check "hold-expiry: an empty hold queue logs nothing" "" "$OUT"
+rm -f /tmp/postqueue /tmp/postsuper /tmp/postsuper.args
+
 # ------------------------------------------------------- MESSAGE_SIZE_LIMIT
 for pair in '=52428800' '50M=52428800' '30M=31457280' '30m=31457280' '31457280=31457280' \
             '2048K=2097152' '1M=1048576' '150M=157286400' '030M=31457280'; do

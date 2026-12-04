@@ -41,6 +41,10 @@ esac
 MESSAGE_SIZE_LIMIT=$(/usr/local/bin/config-tables.sh message-size "${MESSAGE_SIZE_LIMIT:-}")
 export MESSAGE_SIZE_LIMIT
 
+# ------------------------------------------------------ hold queue expiry
+# HOLD_MAX_AGE: like 14d (the default), 12h or 10m; 0 or off disables it.
+/usr/local/bin/hold-expiry.sh max-age "${HOLD_MAX_AGE:-}" >/dev/null
+
 # ------------------------------------------------- render config templates
 envsubst '${POSTFIX_HOSTNAME} ${POSTFIX_DOMAIN} ${TRUSTED_NETWORKS} ${TLS_MIN_VERSION} ${MESSAGE_SIZE_LIMIT}' \
     < "$TEMPLATES/main.cf.tmpl" > /etc/postfix/main.cf
@@ -66,6 +70,7 @@ else
     echo "WARNING: inbound mail will queue until the refresher obtains a token." >&2
 fi
 /usr/local/bin/token-refresher.sh "$OUTBOUND_MODE" &
+/usr/local/bin/hold-expiry.sh loop &
 /usr/local/bin/tls-cert.sh watch &
 
 exec postfix start-fg
