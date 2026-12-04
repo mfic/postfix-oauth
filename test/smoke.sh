@@ -132,6 +132,14 @@ inbound_suite() { # the access policy must hold identically in both modes
     out=$(smtp_dialogue_tls 25 "AUTH PLAIN $auth" 'MAIL FROM:<printers@example.com>' 'RCPT TO:<user@example.org>')
     check "STARTTLS on 25: authenticated printer may relay" '250 2\.1\.5' "$out"
 
+    # config/blocked_recipients binds every client, and only the listed recipient
+    out=$(smtp_dialogue local 25 'MAIL FROM:<printers@example.com>' 'RCPT TO:<user@example.org>' 'RCPT TO:<blocked@example.net>')
+    check "blocked recipient refused with 550 from a trusted IP" \
+        '550 5\.7\.1 <blocked@example\.net>: Recipient address rejected: blocked by the relay' "$out"
+    check "the other recipient of that message is still accepted" '250 2\.1\.5' "$out"
+    out=$(smtp_dialogue_tls 587 "AUTH PLAIN $auth" 'MAIL FROM:<printers@example.com>' 'RCPT TO:<blocked@example.net>')
+    check "blocked recipient refused for an authenticated printer" '550 5\.7\.1 <blocked@example\.net>' "$out"
+
     check_tls_logged 'postfix/smtpd' "the log shows TLS use on 25"
     check_tls_logged 'postfix/submission/smtpd' "the log shows TLS use on 587"
 
@@ -312,6 +320,31 @@ section_graph() {
     decoded=$(printf '%s' "$sent" | decoded_body)
     check "Graph received the original message body" 'SMOKE MARKER 4213' "$decoded"
     check "without a mapping the printer's From is passed on" '^From: printers@example\.com' "$decoded"
+
+    # blocked_recipients: hold parks the message until released, discard drops it
+    reset_requests
+    out=$(smtp_dialogue local 25 'MAIL FROM:<printers@example.com>' 'RCPT TO:<held@example.net>' \
+        'DATA' 'From: printers@example.com' 'To: held@example.net' 'Subject: held' '' 'HELD MARKER 7781' '.')
+    check "a hold recipient is accepted" '250 2\.0\.0 Ok: queued' "$out"
+    out=$(smtp_dialogue local 25 'MAIL FROM:<printers@example.com>' 'RCPT TO:<dropped@example.net>' \
+        'DATA' 'From: printers@example.com' 'To: dropped@example.net' 'Subject: dropped' '' 'x' '.')
+    check "a discard recipient is accepted" '250 2\.0\.0 Ok: queued' "$out"
+    for _ in $(seq 1 20); do
+        out=$(docker exec "$RELAY" postqueue -j)
+        case "$out" in *'"queue_name": "hold"'*) break ;; esac
+        sleep 1
+    done
+    check "the held message waits in the hold queue" '"queue_name": "hold".*held@example\.net' "$out"
+    check "the log says why it is held" 'hold: RCPT from .*<held@example\.net>: Recipient address blocked by the relay' \
+        "$(docker logs "$RELAY" 2>&1)"
+    check "the log says why the other is dropped" 'discard: RCPT from .*<dropped@example\.net>: Recipient address blocked by the relay' \
+        "$(docker logs "$RELAY" 2>&1)"
+    check "neither reaches Graph" '^0$' "$(sendmail_requests | wc -l)"
+    docker exec "$RELAY" postsuper -H ALL >/dev/null 2>&1
+    docker exec "$RELAY" postqueue -f
+    wait_sendmail 1
+    check "a released message goes out" 'HELD MARKER 7781' "$(sendmail_requests | tail -1 | decoded_body)"
+    check "the discarded message never goes out" '^1$' "$(sendmail_requests | wc -l)"
 
     # a failure notice has no mailbox to go out from: logged, never posted to Graph
     reset_requests

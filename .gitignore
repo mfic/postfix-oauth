@@ -1,5 +1,6 @@
 .env
 config/allowed_senders
+config/blocked_recipients
 config/client_accounts
 config/client_senders
 config/sender_routes

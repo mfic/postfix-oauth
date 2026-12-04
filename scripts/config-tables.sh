@@ -3,8 +3,9 @@
 # read_entries here and comes out as a Postfix table, SASL account or setting.
 # Any bad entry is a FATAL and a non-zero exit. Run the two steps in this order:
 #
-#   access <config-dir>          allowed_senders and client_accounts into their
-#                                tables, trusted_networks checked. Prints the
+#   access <config-dir>          allowed_senders, client_accounts and
+#                                blocked_recipients into their tables,
+#                                trusted_networks checked. Prints the
 #                                value for mynetworks; logs go to stderr.
 #   sender-policy <config-dir>   sender_routes and client_senders into their
 #                                tables, the routes file for graph-send.sh and
@@ -117,6 +118,38 @@ trusted_networks() { # trusted_networks <config-dir>
     rm -f "$check_table"
     echo "Loaded $(printf '%s' "$networks" | wc -w) trusted network(s)." >&2
     printf '%s\n' "$networks"
+}
+
+# Lines of "<address-or-domain> [reject|hold|discard]", with inline comments.
+# Mail to such a recipient is refused with 550 (reject, the default), parked in
+# the hold queue (hold) or accepted and dropped (discard). Checked at RCPT TO for
+# every client. hold and discard act on the whole message, as Postfix does. A
+# domain also covers its subdomains. Always writes the table, empty without file.
+load_blocked_recipients() { # load_blocked_recipients <config-dir>
+    local file=$1/blocked_recipients table=/etc/postfix/blocked_recipients line key action extra
+    local -A seen=()
+    local -i rejects=0 holds=0 discards=0
+    read_entries "$file"
+    : > "$table"
+    for line in "${ENTRIES[@]}"; do
+        line=${line%%#*}
+        read -r key action extra <<< "${line//$'\r'/}"
+        [ -z "$extra" ] || fatal "$file: expected '<address-or-domain> [reject|hold|discard]', got '$key $action $extra'"
+        is_mailbox "$key" || [[ "$key" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] \
+            || fatal "$file: '$key' is neither an address nor a domain"
+        key=${key,,}
+        [ -z "${seen[$key]:-}" ] || fatal "$file: '$key' is listed twice"
+        seen[$key]=1
+        case "${action,,}" in
+            ''|reject) printf '%s 550 5.7.1 blocked by the relay (config/blocked_recipients)\n' "$key"; rejects+=1 ;;
+            hold) printf '%s HOLD blocked by the relay (config/blocked_recipients)\n' "$key"; holds+=1 ;;
+            discard) printf '%s DISCARD blocked by the relay (config/blocked_recipients)\n' "$key"; discards+=1 ;;
+            *) fatal "$file: unknown action '$action' for '$key', expected reject, hold or discard" ;;
+        esac >> "$table"
+    done
+    postmap "hash:$table"
+    [ "${#seen[@]}" -eq 0 ] \
+        || echo "Loaded ${#seen[@]} blocked recipient(s): $rejects reject, $holds hold, $discards discard." >&2
 }
 
 is_account() { # is_account <config-dir> <name>
@@ -335,6 +368,7 @@ case "${1:?usage: config-tables.sh access|sender-policy <config-dir>, is-mailbox
 access)
     load_allowed_senders "${2:?config directory}"
     load_client_accounts "$2"
+    load_blocked_recipients "$2"
     trusted_networks "$2"
     ;;
 

@@ -122,6 +122,7 @@ cp config/trusted_networks.example config/trusted_networks   # optional
 cp config/client_accounts.example config/client_accounts     # optional
 cp config/client_senders.example config/client_senders       # optional, see 3a
 cp config/sender_routes.example config/sender_routes         # optional, see 3b
+cp config/blocked_recipients.example config/blocked_recipients   # optional, see 3d
 
 docker compose -f docker-compose.graph.yml up -d --build     # graph mode
 # or: docker compose -f docker-compose.smtp.yml up -d --build (needs RELAY_MAILBOX)
@@ -297,6 +298,50 @@ New-InboundConnector -Name "postfix-relay" -ConnectorType OnPremises -SenderDoma
 In the log, a connector message shows `relay=` with the MX host and
 `postfix/connector/smtp` lines, including `Verified TLS connection established`.
 
+### 3d. Optional: block a recipient
+
+`config/blocked_recipients` stops mail to listed recipients, even from an allowed
+sender. Use it for mail a device or application sends correctly that should not
+leave, for example until someone decides where it belongs. One address or domain
+per line, then an action:
+
+```
+orders@example.net hold      # until the customer answers
+old-supplier.example         # reject, the default
+```
+
+| Action | The sending device sees | The message |
+|---|---|---|
+| `reject` (default) | `550 5.7.1 <recipient>: Recipient address rejected: blocked by the relay` at `RCPT TO` | is never accepted for that recipient; the other recipients still get it |
+| `hold` | success (`250`) | waits in the hold queue until you release or delete it |
+| `discard` | success (`250`) | is dropped, and nobody is told |
+
+- **The block applies to every client:** trusted IPs and authenticated printers,
+  in both outbound modes, including connector senders.
+- **`hold` and `discard` act on the whole message.** That is how Postfix handles
+  them: a message to a held recipient and another recipient is held for both, and
+  a discarded one is dropped for both. `reject` affects only the listed recipient.
+- **A domain covers its subdomains:** `example.net` also blocks
+  `user@mail.example.net`. A listed address blocks only that address.
+- **`reject` tells the sender; the other two don't.** Prefer `reject`, unless the
+  device or application can't cope with an error, for example a batch job that
+  stops or retries forever.
+
+Changes apply with `docker compose restart`. Held messages stay across restarts,
+in the queue volume. To see, release or delete them:
+
+```bash
+docker compose exec postfix postqueue -p             # held messages are marked with !
+docker compose exec postfix postcat -q <queue-id>    # read one
+docker compose exec postfix postsuper -H <queue-id>  # release it: sends it now
+docker compose exec postfix postsuper -d <queue-id>  # delete it
+```
+
+A released message is not checked again, so it goes out even though its
+recipient is still listed. In the log, a blocked recipient shows `reject: RCPT`,
+`hold: RCPT` or `discard: RCPT` with `blocked by the relay
+(config/blocked_recipients)`.
+
 ### 4. Point the printers at it
 
 | Printer capability | Settings |
@@ -471,6 +516,7 @@ and the running relay is left as it was:
 | `config/client_accounts` | Optional `user password` lines for SASL accounts |
 | `config/client_senders` | Optional `client mailbox` lines giving a printer its own sender (step 3a) |
 | `config/sender_routes` | Optional per-address lines: post via another mailbox, send through the Exchange connector, or rewrite the sender (steps 3b, 3c) |
+| `config/blocked_recipients` | Optional recipients (addresses or domains) the relay refuses, holds or drops mail for (step 3d) |
 | `config/tls/cert.pem` + `key.pem` | Optional real TLS cert (self-signed otherwise, see step 4) |
 | `cloudflare.ini` | Optional Cloudflare token for the Let's Encrypt sidecar (step 4a), mounted only into the sidecar |
 | `postfix/main.cf.tmpl`, `postfix/master.cf` | The Postfix policy — rendered/copied at startup, linted with `postfix check` |

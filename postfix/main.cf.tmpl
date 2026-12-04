@@ -21,7 +21,9 @@ mynetworks = 127.0.0.0/8 [::1]/128 ${TRUSTED_NETWORKS}
 # inbound (printers -> us)
 smtpd_helo_required = yes
 smtpd_relay_restrictions = permit_mynetworks, permit_sasl_authenticated, reject
-smtpd_recipient_restrictions = permit_mynetworks, permit_sasl_authenticated, reject
+# config/blocked_recipients comes first, so it applies to every client
+smtpd_recipient_restrictions = check_recipient_access hash:/etc/postfix/blocked_recipients,
+    permit_mynetworks, permit_sasl_authenticated, reject
 # sender whitelist applies to EVERYONE, including whitelisted IPs and
 # authenticated printers: unknown MAIL FROM -> 554
 # (entries in config/client_senders and config/sender_routes extend this list

@@ -1,0 +1,11 @@
+# Optional: recipients the relay never sends to - one address or domain per line,
+# then an action, '#' comments allowed. A domain also covers its subdomains.
+#   reject   (default) refuse at RCPT TO with 550: the sending device sees the error
+#   hold     accept, then park the whole message in the hold queue until released
+#            (postsuper -H <queue-id>) or deleted (postsuper -d <queue-id>)
+#   discard  accept, then drop the whole message without telling anyone
+# hold and discard act on every recipient of the message, not just the listed one.
+# An invalid line stops the relay at startup.
+# Copy to config/blocked_recipients and edit. Apply with: docker compose restart
+orders@example.net hold      # until the customer says where it belongs
+old-supplier.example         # reject anything to this domain

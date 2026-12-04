@@ -35,7 +35,7 @@ check() { # check <name> <expected> <actual>
 
 # A new, valid minimum: one allowed sender and nothing else, as on a fresh container.
 fresh() {
-    rm -rf /config /etc/sasldb2 "$POSTFIX"/allowed_senders* "$POSTFIX"/client_sender_* "$POSTFIX"/sender_route_* /etc/postfix-relay/sender_routes "$POSTFIX"/sender_transport*
+    rm -rf /config /etc/sasldb2 "$POSTFIX"/allowed_senders* "$POSTFIX"/client_sender_* "$POSTFIX"/sender_route_* /etc/postfix-relay/sender_routes "$POSTFIX"/sender_transport* "$POSTFIX"/blocked_recipients*
     cp /tmp/main.cf.orig "$POSTFIX/main.cf"
     cp /tmp/master.cf.orig "$POSTFIX/master.cf"
     unset CONNECTOR_HOST CONNECTOR_PORT CONNECTOR_CLIENT_CERT CONNECTOR_CA_FILE
@@ -600,6 +600,38 @@ for value in '' printers example.com @example.com printers@ 'a b@example.com' 'a
     RC=$?
     check "is-mailbox refuses $(printf '%q' "$value")" 1 "$RC"
 done
+
+# ------------------------------------------------------- blocked_recipients
+lookup() { postmap -q "$1" "hash:$POSTFIX/blocked_recipients"; }
+BLOCK_TEXT="blocked by the relay (config/blocked_recipients)"
+
+fresh; load
+check "blocked_recipients: no file, an empty table" "" "$(table blocked_recipients)"
+check "blocked_recipients: no file, the table is built" yes "$([ -e "$POSTFIX/blocked_recipients.db" ] && echo yes)"
+not_logged "blocked_recipients: no file, nothing logged" "blocked recipient"
+
+fresh; config blocked_recipients $'# who never gets mail\nOrders@Example.NET\r\nhold@example.net hold   # until the customer answers\nexample.com DISCARD\nexplicit@example.org reject\n'
+load
+check "blocked_recipients: loads" 0 "$RC"
+check "blocked_recipients: default action is a 550" "550 5.7.1 $BLOCK_TEXT" "$(lookup orders@example.net)"
+check "blocked_recipients: keys are lowercased" "550 5.7.1 $BLOCK_TEXT" "$(lookup ORDERS@EXAMPLE.NET)"
+check "blocked_recipients: explicit reject" "550 5.7.1 $BLOCK_TEXT" "$(lookup explicit@example.org)"
+check "blocked_recipients: hold" "HOLD $BLOCK_TEXT" "$(lookup hold@example.net)"
+check "blocked_recipients: a domain, action in capitals" "DISCARD $BLOCK_TEXT" "$(lookup example.com)"
+check "blocked_recipients: another address at a listed address's domain is free" "" "$(lookup other@example.net)"
+logged "blocked_recipients: logged" "Loaded 4 blocked recipient(s): 2 reject, 1 hold, 1 discard."
+
+fresh; config blocked_recipients $'orders@example.net hold now\n'; load
+refused "blocked_recipients: extra field" "FATAL: /config/blocked_recipients: expected '<address-or-domain> [reject|hold|discard]', got 'orders@example.net hold now'"
+fresh; config blocked_recipients $'orders@example.net bounce\n'; load
+refused "blocked_recipients: unknown action" "FATAL: /config/blocked_recipients: unknown action 'bounce' for 'orders@example.net', expected reject, hold or discard"
+for value in orders 'orders@' '@example.net' 'a@b@example.net' localhost '*.example.net' 10.0.0.1/8; do
+    fresh; config blocked_recipients "$value"$'\n'; load
+    refused "blocked_recipients: refuses '$value'" "FATAL: /config/blocked_recipients: '$value' is neither an address nor a domain"
+done
+fresh; config blocked_recipients $'orders@example.net\nORDERS@example.net hold\n'; load
+refused "blocked_recipients: listed twice" "FATAL: /config/blocked_recipients: 'orders@example.net' is listed twice"
+fresh
 
 # ------------------------------------------------------- MESSAGE_SIZE_LIMIT
 for pair in '=52428800' '50M=52428800' '30M=31457280' '30m=31457280' '31457280=31457280' \

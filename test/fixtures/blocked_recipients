@@ -1,0 +1,4 @@
+# smoke test: one recipient per action
+blocked@example.net
+held@example.net hold
+dropped@example.net discard
