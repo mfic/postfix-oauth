@@ -148,6 +148,7 @@ Changes need `docker compose up -d`.
 | `HOLD_MAX_AGE` | `14d` | Held mail ([step 3d](#3d-optional-block-a-recipient)) older than this is deleted: like `14d`, `12h` or `30m`; `0` or `off` keeps it |
 | `FAILURE_NOTICE_MAILBOX`, `FAILURE_NOTICE_SENDER` | — | graph mode: who receives failure notices, and the mailbox they are sent as. Both or neither ([Failure notices](#failure-notices)) |
 | `FAILURE_NOTICE_ATTACH_MESSAGE` | `no` | graph mode: `yes` attaches the failed message to the notice |
+| `GRAPH_CONCURRENCY` | `4` | graph mode: messages sent to Graph at once, 1 to 10. Graph allows 4 at once per mailbox; above that a burst from one sender gets `HTTP 429` (`MailboxConcurrency`) and waits for a retry |
 | `CONNECTOR_HOST` | — | The tenant's MX host, required for `connector` lines in `config/sender_routes` (step 3c) |
 | `CONNECTOR_PORT` | `25` | Port on `CONNECTOR_HOST` |
 | `CONNECTOR_CLIENT_CERT` | `no` | `yes` shows the relay's certificate, for a connector that identifies the relay by certificate (step 3c) |
@@ -590,6 +591,10 @@ Docker only reads that file when it creates the container.
 - Graph errors map to queue behavior: `429`/`5xx` and network failures are
   **deferred and retried**, other `4xx` (e.g. access denied by the scope above)
   **fail the message**. See [Failure notices](#failure-notices).
+- **At most `GRAPH_CONCURRENCY` messages (default 4) go to Graph at once.**
+  Graph allows 4 concurrent requests per mailbox, so a burst from one sender,
+  like a script mailing 15 users in one second, stays inside the limit instead
+  of drawing `429 ApplicationThrottled` ("MailboxConcurrency") retries.
 - **A `504` can mean the message was sent anyway.** Microsoft's gateway answers
   `504` after 30 seconds while `sendMail` may still complete behind it. In live
   tests (December 2026) it went both ways: one message arrived anyway, so the

@@ -15,6 +15,16 @@ TOKEN_FILE="${TOKEN_FILE:-/etc/tokens/token}"
 case "${1:?usage: outbound-graph.sh setup|token-scope|write-token}" in
 
 setup)
+    # GRAPH_CONCURRENCY: messages handed to Graph at once, 1 to 10 (the graph
+    # transport's process limit in master.cf). Graph allows 4 concurrent requests
+    # per mailbox; more and a burst from one sender gets 429 MailboxConcurrency.
+    GRAPH_CONCURRENCY=${GRAPH_CONCURRENCY:-4}
+    case "$GRAPH_CONCURRENCY" in
+        [1-9]|10) ;;
+        *)
+            echo "FATAL: GRAPH_CONCURRENCY must be a number from 1 to 10, not '$GRAPH_CONCURRENCY'." >&2
+            exit 1 ;;
+    esac
     cat >> /etc/postfix/main.cf <<'EOF'
 # OUTBOUND_MODE=graph: deliver via the Graph sendMail API (pipe transport).
 # The fixed "graph" nexthop makes all recipients of a message one queue
@@ -22,8 +32,8 @@ setup)
 # (multiple calls would duplicate delivery to the MIME header recipients).
 default_transport = graph:graph
 graph_destination_recipient_limit = 1000
-graph_destination_concurrency_limit = 5
 EOF
+    echo "graph_destination_concurrency_limit = $GRAPH_CONCURRENCY" >> /etc/postfix/main.cf
 
     # A half-configured or malformed setting would only show up when a message
     # fails, so stop now. The values also end up in a file graph-send.sh sources.

@@ -260,6 +260,8 @@ bad_config_suite() {
     check "boot refuses an unknown TLS version" 'FATAL: TLS_MIN_VERSION must be' "$out"
     out=$(FIXTURES=./fixtures run_entrypoint MESSAGE_SIZE_LIMIT=30)
     check "boot refuses a message size under 1M" "FATAL: MESSAGE_SIZE_LIMIT '30' is 30 bytes, outside 1M to 150M" "$out"
+    out=$(FIXTURES=./fixtures run_entrypoint GRAPH_CONCURRENCY=0)
+    check "boot refuses a GRAPH_CONCURRENCY outside 1 to 10" "FATAL: GRAPH_CONCURRENCY must be a number from 1 to 10, not '0'" "$out"
     out=$(FIXTURES=./fixtures run_entrypoint HOLD_MAX_AGE=2weeks)
     check "boot refuses an unreadable HOLD_MAX_AGE" "FATAL: HOLD_MAX_AGE must be a number with m, h or d" "$out"
     $ENTRYPOINT_COMPOSE down -v --remove-orphans >/dev/null 2>&1
@@ -311,6 +313,8 @@ section_graph() {
     check "boot log shows when no network is trusted" 'Loaded 0 trusted network\(s\)' "$(docker logs "$RELAY" 2>&1)"
     check "without a mapping the sender policy is the plain whitelist" \
         '^check_sender_access hash:/etc/postfix/allowed_senders, reject$' "$out"
+    check "Graph gets at most GRAPH_CONCURRENCY (default 4) messages at once" \
+        '^4$' "$(docker exec "$RELAY" postconf -h graph_destination_concurrency_limit)"
 
     # end to end: an accepted message reaches Graph sendMail
     out=$(smtp_dialogue local 25 'MAIL FROM:<printers@example.com>' 'RCPT TO:<user@example.org>' \
