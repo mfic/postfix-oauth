@@ -2,6 +2,10 @@
 # chroot disabled everywhere so sasldb/token files are reachable.
 # service type  private unpriv  chroot  wakeup  maxproc command + args
 smtp       inet  n       -       n       -       -       smtpd
+  # trusted_networks relay without auth on 25, so AUTH is not offered to them there: a client
+  # that tries AUTH whenever it is advertised (Send-MailMessage with default credentials) would
+  # otherwise fail where it worked against a relay without SASL. 587 still offers AUTH to everyone.
+  -o smtpd_sasl_exceptions_networks=$mynetworks
 submission inet  n       -       n       -       -       smtpd
   -o syslog_name=postfix/submission
   -o smtpd_tls_security_level=may

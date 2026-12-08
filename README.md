@@ -4,7 +4,8 @@ A dockerized Postfix MTA that lets printers/scanners with **no modern auth
 support** send mail through Microsoft 365. Printers connect either
 
 - **without authentication**, if their IP is in `config/trusted_networks`, or
-- **with a per-printer username/password** (SASL PLAIN/LOGIN on port 587 or 25).
+- **with a per-printer username/password** (SASL PLAIN/LOGIN on port 587 or 25;
+  on 25 only from IPs outside `config/trusted_networks`).
 
 **Sender lockdown:** only envelope senders listed in `config/allowed_senders`
 are accepted — for every client, whitelisted or authenticated. Anything else is
@@ -385,6 +386,12 @@ has a queue ID, so find the ID with `postqueue -p`.
 |---|---|
 | No auth (IP in `config/trusted_networks`) | SMTP server = relay IP, port 25, no auth, no TLS needed |
 | Username/password | Port 587 (or 25), STARTTLS if supported, PLAIN/LOGIN with an account from `config/client_accounts` |
+
+Port 25 does not offer AUTH to a client in `config/trusted_networks`: it relays
+without it, and some clients try AUTH whenever it is advertised and give up when
+it fails (Windows `Send-MailMessage` with default credentials does). A trusted
+client that should log in, for an account's sender mapping, uses port 587, which
+offers AUTH to everyone.
 
 The From/sender address on the printer must be one of `config/allowed_senders`,
 unless the printer has a mapped mailbox (step 3a).

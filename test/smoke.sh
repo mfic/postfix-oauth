@@ -116,6 +116,11 @@ inbound_suite() { # the access policy must hold identically in both modes
 
     out=$(smtp_dialogue remote 25 'MAIL FROM:<printers@example.com>' 'RCPT TO:<user@example.org>')
     check "untrusted IP without auth denied relay" '554 5\.7\.1 .*Recipient address rejected' "$out"
+    check "AUTH offered on 25 to an untrusted IP" '^250.AUTH ' "$out"
+    out=$(smtp_dialogue local 25)
+    absent "AUTH not offered on 25 to a trusted IP" '^250.AUTH ' "$out"
+    out=$(smtp_dialogue local 587)
+    check "AUTH still offered on 587 to a trusted IP" '^250.AUTH ' "$out"
 
     auth=$(docker exec "$RELAY" sh -c "printf '\0printer-test\0TestSecret123!' | base64 -w0")
     out=$(smtp_dialogue remote 587 "AUTH PLAIN $auth" 'MAIL FROM:<printers@example.com>' 'RCPT TO:<user@example.org>')
@@ -420,6 +425,7 @@ section_trusted_networks() {
 
     out=$(smtp_dialogue remote 25 'MAIL FROM:<printers@example.com>' 'RCPT TO:<user@example.org>')
     check "client in trusted_networks relays without auth" '250 2\.1\.5' "$out"
+    absent "trusted_networks client sees no AUTH on 25" '^250.AUTH ' "$out"
     out=$(smtp_dialogue remote 25 'MAIL FROM:<evil@nowhere.com>' 'RCPT TO:<user@example.org>')
     check "trusted network stays bound by the whitelist" '554 5\.7\.1 .*Sender address rejected' "$out"
     out=$(docker exec "$RELAY" postconf -h mynetworks)
